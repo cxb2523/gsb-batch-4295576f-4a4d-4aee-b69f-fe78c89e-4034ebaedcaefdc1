@@ -12,6 +12,10 @@ import {
   DropdownMenuTrigger,
 } from "../ui/dropdown-menu";
 import { OpenWeatherWeatherMapLayer } from "@/types/openweather";
+import {
+  WeatherLayerController,
+  removeWeatherLayer,
+} from "@/lib/weather/map-layer-pipeline";
 
 const MAPBOX_ACCESS_TOKEN = process.env.NEXT_PUBLIC_MAPBOX_ACCESS_TOKEN;
 
@@ -28,36 +32,26 @@ const WEATHER_MAP_LAYERS: {
   { value: "temp_new", label: "Temperature" },
 ];
 
-function addWeatherLayer(map: mapboxgl.Map, layer: OpenWeatherWeatherMapLayer) {
-  if (map.getSource("openweather-tiles")) {
-    map.removeLayer("openweather-layer");
-    map.removeSource("openweather-tiles");
-  }
-  map.addSource("openweather-tiles", {
-    type: "raster",
-    tiles: [`/api/weather/${layer}/{z}/{x}/{y}`],
-    tileSize: 256,
-  });
-  map.addLayer({
-    id: "openweather-layer",
-    type: "raster",
-    source: "openweather-tiles",
-    paint: {
-      "raster-opacity": 0.8,
-      "raster-saturation": 1, // >1 = more saturated (default 1)
-      "raster-brightness-min": 0.15, // lifts shadows so colors pop on white
-      "raster-brightness-max": 1, // slight highlight boost
-      "raster-contrast": 1, // more separation from base map
-    },
-  });
-}
-
 export default function Map({ lat, lon }: { lat: number; lon: number }) {
   const [layer, setLayer] = useState<OpenWeatherWeatherMapLayer>(DEFAULT_LAYER);
 
   const mapRef = useRef<mapboxgl.Map | null>(null);
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
+  const controllerRef = useRef<WeatherLayerController | null>(null);
+  // Always points at the latest layer selection, including selections made
+  // before the map style has finished loading.
+  const layerRef = useRef<OpenWeatherWeatherMapLayer>(DEFAULT_LAYER);
 
+  useEffect(() => {
+    layerRef.current = layer;
+  }, [layer]);
+
+  /**
+   * Create the map exactly once. Layer switching is driven by the controller
+   * inside this effect so that every asynchronous callback (the style "load"
+   * handler and each selection's apply step) is guarded by a generation
+   * token: a stale switch cannot write an old layer back onto the map.
+   */
   useEffect(() => {
     const token = MAPBOX_ACCESS_TOKEN;
     if (!token) {
@@ -65,12 +59,13 @@ export default function Map({ lat, lon }: { lat: number; lon: number }) {
       return;
     }
 
-    if (!mapContainerRef.current) return;
+    const container = mapContainerRef.current;
+    if (!container) return;
 
     mapboxgl.accessToken = token;
 
     const map = new mapboxgl.Map({
-      container: mapContainerRef.current,
+      container,
       style: "mapbox://styles/mapbox/light-v11",
       center: [lon, lat],
       zoom: 5,
@@ -78,20 +73,34 @@ export default function Map({ lat, lon }: { lat: number; lon: number }) {
       refreshExpiredTiles: false,
     });
 
+    const controller = new WeatherLayerController(layerRef.current);
     mapRef.current = map;
+    controllerRef.current = controller;
 
-    // Add navigation controls
     map.addControl(new mapboxgl.NavigationControl(), "top-right");
 
-    // Add a weather layer
-    map.on("load", () => {
-      addWeatherLayer(map, DEFAULT_LAYER);
-    });
+    const handleLoad = () => {
+      // Selections made while the style was still loading were coalesced in
+      // the controller; this applies only the most recent one.
+      controller.markReady(map);
+    };
+    map.on("load", handleLoad);
 
     return () => {
+      // Invalidate every token first so in-flight callbacks become no-ops,
+      // then remove the weather layer explicitly (cancelling its tile
+      // requests) before destroying the map and its listeners.
+      controller.dispose();
+      // Explicitly tear down the raster layer/source so its tile requests
+      // are cancelled before the map instance is destroyed.
+      removeWeatherLayer(map);
+      map.off("load", handleLoad);
       map.remove();
       mapRef.current = null;
+      controllerRef.current = null;
     };
+    // The map is created once; center changes are handled by the flyTo effect.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   /**
@@ -106,12 +115,18 @@ export default function Map({ lat, lon }: { lat: number; lon: number }) {
   }, [lat, lon]);
 
   /**
-   * Update weather layer when layer state changes, no re-render of the map component
+   * Rebuild the weather raster layer for every selection. The controller
+   * queues the selection while the style is still loading (only the last one
+   * is applied on load) and rejects stale tokens afterwards, so late results
+   * from a previous switch can never repaint an old layer.
    */
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !map.getSource("openweather-tiles")) return;
-    addWeatherLayer(map, layer);
+    const controller = controllerRef.current;
+    if (!map || !controller) return;
+
+    const token = controller.select(layer);
+    controller.apply(map, layer, token);
   }, [layer]);
 
   return (

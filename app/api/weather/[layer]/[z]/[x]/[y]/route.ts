@@ -9,6 +9,11 @@ const VALID_LAYERS: Set<string> = new Set<OpenWeatherWeatherMapLayer>([
   "temp_new",
 ]);
 
+/** Error responses must never be cached by browsers, CDNs or the data cache. */
+const ERROR_HEADERS = {
+  "Cache-Control": "no-store",
+} as const;
+
 export async function GET(
   _request: NextRequest,
   {
@@ -18,25 +23,51 @@ export async function GET(
   const { layer, z, x, y } = await params;
 
   if (!VALID_LAYERS.has(layer)) {
-    return NextResponse.json({ error: "Invalid layer" }, { status: 400 });
+    return NextResponse.json(
+      { error: "Invalid layer" },
+      { status: 400, headers: ERROR_HEADERS },
+    );
   }
 
   const apiKey = process.env.OPENWEATHER_API_KEY;
   if (!apiKey) {
     return NextResponse.json(
       { error: "Weather API key is not set" },
-      { status: 500 },
+      { status: 500, headers: ERROR_HEADERS },
     );
   }
 
-  const tileUrl = `https://tile.openweathermap.org/map/${layer}/${z}/${x}/${y}.png?appid=${apiKey}`;
+  // The layer is part of the upstream URL, which is the server-side fetch
+  // cache key, and of this route's path, which is the browser/CDN cache key.
+  // The per-layer cache tag additionally allows invalidating one layer at a
+  // time. Tiles of different layers therefore can never share a cache entry.
+  // The base URL can be overridden via OPENWEATHER_TILE_BASE_URL for local
+  // testing against a fake upstream; production leaves it unset.
+  const tileBaseUrl =
+    process.env.OPENWEATHER_TILE_BASE_URL ??
+    "https://tile.openweathermap.org";
+  const tileUrl = `${tileBaseUrl}/map/${layer}/${z}/${x}/${y}.png?appid=${apiKey}`;
 
-  const res = await fetch(tileUrl);
+  let res: Response;
+  try {
+    res = await fetch(tileUrl, {
+      next: {
+        revalidate: 1800,
+        tags: [`weather-tile:${layer}`],
+      },
+    });
+  } catch {
+    // Network failure / DNS error / aborted upstream connection.
+    return NextResponse.json(
+      { error: "Failed to fetch weather tile" },
+      { status: 500, headers: ERROR_HEADERS },
+    );
+  }
 
   if (!res.ok) {
     return NextResponse.json(
       { error: "Failed to fetch weather tile" },
-      { status: 500 },
+      { status: 500, headers: ERROR_HEADERS },
     );
   }
 
