@@ -5,6 +5,9 @@ import { TbWorldLatitude, TbWorldLongitude } from 'react-icons/tb';
 import type { City } from '@/types/CityType';
 import { MdLocationPin } from 'react-icons/md';
 import LocalDate from './LocalDate';
+import Temperature from './Temperature';
+import UnitToggle from './UnitToggle';
+import ShareCardButton from './ShareCardButton';
 
 const OverView = ({ data, city }: { data: Current; city: City }) => {
     return (
@@ -13,16 +16,22 @@ const OverView = ({ data, city }: { data: Current; city: City }) => {
                 <h3 className="text-sm md:text-base mb-3 text-gray-400">
                     <MdLocationPin className="inline-block" /> {city.name}, {city.country}
                 </h3>
-                <p className="text-xs md:text-sm uppercase text-gray-400">
-                    <FaClock className="mr-1 inline-block" />
-                    <LocalDate date={data.dt * 1000} />
-                </p>
+                <div className="flex items-center gap-3">
+                    <UnitToggle />
+                    <p className="text-xs md:text-sm uppercase text-gray-400">
+                        <FaClock className="mr-1 inline-block" />
+                        <LocalDate date={data.dt * 1000} />
+                    </p>
+                </div>
             </div>
             <div className="my-4 flex items-center justify-between">
                 <div>
-                    <h2 className="text-5xl font-medium md:text-6xl">{data.temp.toFixed(0)}°</h2>
+                    <h2 className="text-5xl font-medium md:text-6xl">
+                        <Temperature celsius={data.temp} />
+                    </h2>
                     <p className="mt-1 text-gray-400 text-sm md:text-base">
-                        <FaThermometerHalf className="inline-block" /> Feels like: {data.feels_like.toFixed(1)}°
+                        <FaThermometerHalf className="inline-block" /> Feels like:{' '}
+                        <Temperature celsius={data.feels_like} fractionDigits={1} />
                     </p>
                 </div>
                 <img
@@ -36,6 +45,10 @@ const OverView = ({ data, city }: { data: Current; city: City }) => {
 
                 <p className="text-xs hidden md:text-sm">Lon: {city.lon.toFixed(3)}°</p>
                 {/* <p className="md:text-sm">Feels like: {data.feels_like}</p> */}
+            </div>
+
+            <div className="mt-5 border-t border-gray-700 pt-4">
+                <ShareCardButton city={city} current={data} />
             </div>
 
             {/* 

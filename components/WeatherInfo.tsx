@@ -3,6 +3,7 @@ import { FaCloud, FaWater, FaWind } from 'react-icons/fa';
 import { LuSunrise, LuSunset } from 'react-icons/lu';
 import { MdDewPoint, MdOutlineVisibility } from 'react-icons/md';
 import { MdSunnySnowing } from 'react-icons/md';
+import Temperature from './Temperature';
 
 interface Props {
     data: Current;
@@ -89,7 +90,11 @@ const WeatherInfo = ({ data }: Props) => {
             title: 'Humidity',
             value: `${data.humidity}`,
             unit: '%',
-            detail: `Dew at ${data.dew_point.toFixed(0)}°C`,
+            detail: (
+                <>
+                    Dew at <Temperature celsius={data.dew_point} />
+                </>
+            ),
             icon: <MdDewPoint />,
         },
         {

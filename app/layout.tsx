@@ -4,6 +4,7 @@ import './globals.css';
 import ChartInit from '@/utils/ChartInit';
 import Footer from '@/components/Footer';
 import SearchBar from '@/components/SearchBar';
+import UnitProvider from '@/components/UnitProvider';
 
 export const revalidate = 0;
 
@@ -49,11 +50,13 @@ export default function RootLayout({
         <html lang="en">
             <body className={poppins.className}>
                 <ChartInit />
-                <div className="mx-auto min-h-screen max-w-[86rem] p-4">
-                    <SearchBar />
-                    <div>{children}</div>
-                </div>
-                <Footer />
+                <UnitProvider>
+                    <div className="mx-auto min-h-screen max-w-[86rem] p-4">
+                        <SearchBar />
+                        <div>{children}</div>
+                    </div>
+                    <Footer />
+                </UnitProvider>
             </body>
         </html>
     );
