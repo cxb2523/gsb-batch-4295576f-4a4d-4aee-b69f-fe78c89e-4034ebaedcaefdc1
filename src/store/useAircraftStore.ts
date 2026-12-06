@@ -10,6 +10,7 @@ import {
   type NumericInputKey,
   type SolverOutput,
 } from '../physics/types.ts';
+import type { RibbonColorMode } from '../scene/liftRibbonGeometry.ts';
 import type { UnitSystem } from '../ui/units.ts';
 import { decodeDesignFromQuery } from '../ui/urlState.ts';
 
@@ -20,6 +21,7 @@ export interface AircraftStoreState {
   unitSystem: UnitSystem;
   showCgNp: boolean;
   showLiftRibbon: boolean;
+  ribbonColorMode: RibbonColorMode;
   setConfigField: <K extends keyof AircraftConfig>(
     key: K,
     value: AircraftConfig[K],
@@ -31,6 +33,7 @@ export interface AircraftStoreState {
   setUnitSystem: (unitSystem: UnitSystem) => void;
   setShowCgNp: (show: boolean) => void;
   setShowLiftRibbon: (show: boolean) => void;
+  setRibbonColorMode: (mode: RibbonColorMode) => void;
   resetToBaseline: () => void;
 }
 
@@ -70,6 +73,7 @@ export const useAircraftStore = create<AircraftStoreState>((set) => ({
   unitSystem: initialDesign.unitSystem,
   showCgNp: true,
   showLiftRibbon: true,
+  ribbonColorMode: 'ratio',
 
   setConfigField: (key, value) =>
     set((state) => {
@@ -100,6 +104,7 @@ export const useAircraftStore = create<AircraftStoreState>((set) => ({
   setUnitSystem: (unitSystem) => set({ unitSystem }),
   setShowCgNp: (showCgNp) => set({ showCgNp }),
   setShowLiftRibbon: (showLiftRibbon) => set({ showLiftRibbon }),
+  setRibbonColorMode: (ribbonColorMode) => set({ ribbonColorMode }),
 
   resetToBaseline: () =>
     set(() => {

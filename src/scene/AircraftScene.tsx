@@ -24,6 +24,7 @@ import {
   type FuselageAnchors,
 } from './fuselageGeometry.ts';
 import { LiftRibbon } from './LiftRibbon.tsx';
+import { LiftRibbonLegend } from './LiftRibbonLegend.tsx';
 import {
   buildControlSurfaceSeamsGeometry,
   buildHTailBundle,
@@ -1037,6 +1038,7 @@ function SceneControls({ isTouchDevice }: { isTouchDevice: boolean }) {
   const output = useAircraftStore((s) => s.output);
   const showCgNp = useAircraftStore((s) => s.showCgNp);
   const showLiftRibbon = useAircraftStore((s) => s.showLiftRibbon);
+  const ribbonColorMode = useAircraftStore((s) => s.ribbonColorMode);
 
   useEffect(() => {
     if (isTouchDevice) {
@@ -1050,6 +1052,7 @@ function SceneControls({ isTouchDevice }: { isTouchDevice: boolean }) {
     output,
     showCgNp,
     showLiftRibbon,
+    ribbonColorMode,
   ]);
 
   return (
@@ -1141,7 +1144,8 @@ export function AircraftScene() {
         <SceneControls isTouchDevice={isTouchDevice} />
       </Canvas>
 
-      <div className="pointer-events-auto absolute top-2 right-2 flex items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-900/85 px-1.5 py-1 text-[11px] text-slate-200 backdrop-blur-md sm:top-3 sm:right-3 sm:gap-2 sm:px-2.5 sm:py-1.5 sm:text-xs">
+      <div className="pointer-events-none absolute top-2 right-2 flex flex-col items-end gap-2 sm:top-3 sm:right-3">
+        <div className="pointer-events-auto flex items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-900/85 px-1.5 py-1 text-[11px] text-slate-200 backdrop-blur-md sm:gap-2 sm:px-2.5 sm:py-1.5 sm:text-xs">
         <button
           type="button"
           onClick={() => setShowLiftRibbon(!showLiftRibbon)}
@@ -1176,6 +1180,9 @@ export function AircraftScene() {
             </span>
           </div>
         )}
+        </div>
+
+        {showLiftRibbon && <LiftRibbonLegend />}
       </div>
     </div>
   );
