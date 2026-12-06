@@ -47,6 +47,19 @@ export function useAudioProcessor(mode: SSTVMode = 'ROBOT36') {
 
   // Decoder will be initialized when we start recording and know the sample rate
 
+  // Keep an existing decoder in sync with the selected mode. setMode rebuilds
+  // the line decoder, image dimensions and all buffered/partial-line state so
+  // no residue from the previous mode can leak into the new image.
+  useEffect(() => {
+    if (decoderRef.current) {
+      decoderRef.current.setMode(mode);
+      setState(prev => ({
+        ...prev,
+        stats: decoderRef.current ? decoderRef.current.getStats() : prev.stats,
+      }));
+    }
+  }, [mode]);
+
   const startRecording = async () => {
     try {
       // Check support at call time, not from state
