@@ -72,6 +72,8 @@
   let transform = zoomIdentity;
   let size = { width: 0, height: 0 };
   let palette: Palette | null = null;
+  /** A new theme's palette, waiting for the frame that repaints the network with it */
+  let pending: Palette | null = null;
   let dirty = true;
   /** When the last frame was drawn */
   let painted = 0;
@@ -201,7 +203,9 @@
   }
 
   $effect(() => {
-    palette = readPalette(wrap, dark);
+    // read for the theme asked for, whether or not the page's own scheme has caught up
+    pending = readPalette(wrap, dark);
+    // both layers go again: the network with the new palette, the trains on their next frame
     dirty = true;
   });
 
@@ -344,7 +348,15 @@
       // far out, trains crawl a pixel a second, so there's no need for 60 frames of it
       const busy = dirty || morphing || lens.fade < 1 || focus.train !== null;
       const every = busy ? 0 : 1000 / clamp(v.k * 160, 12, 60);
-      if (now - painted < every || !palette) return;
+      if (now - painted < every) return;
+      // a new theme's palette takes over only at the top of a frame whose network
+      // repaint is already due, so the trains never wear it before the stations do
+      if (pending) {
+        palette = pending;
+        pending = null;
+        dirty = true;
+      }
+      if (!palette) return;
       const dt = Math.min(0.25, (now - last) / 1000);
       last = painted = now;
       if (morph.pin) {

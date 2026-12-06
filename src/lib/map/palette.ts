@@ -26,22 +26,19 @@ export const tint = (rgb: string) => towards(rgb, brightness(rgb) > 140 ? 0 : 25
 /** An rgb() colour taken much darker for the day map, or much lighter for the night one */
 export const edge = (rgb: string, night: boolean) => towards(rgb, night ? 255 : 0, EDGE);
 
-/** Tokens hold light-dark(), which only resolves once it lands on a real property */
-export function readPalette(root: HTMLElement, night: boolean): Palette {
-  const probe = document.createElement('span');
-  probe.hidden = true;
-  // the page's own scheme might not have caught up yet
-  probe.style.colorScheme = night ? 'dark' : 'light';
-  root.append(probe);
-  const resolve = (colour: string) => {
-    probe.style.color = colour;
-    return getComputedStyle(probe).color;
-  };
+/** The colour scheme a palette is read for, so the cache never hands one scheme the other's */
+export type Scheme = 'light' | 'dark';
+
+/**
+ * The palette for one scheme, from a resolver that turns a colour token into an
+ * rgb() colour under that scheme — split from the DOM so tests can drive it
+ */
+export function buildPalette(resolve: (colour: string) => string, night: boolean): Palette {
   const read = (token: string) => resolve(`var(${token})`);
   const perLine = (colour: (line: Line) => string) =>
     Object.fromEntries(LINES.map((line) => [line.id, colour(line)])) as Record<LineId, string>;
   const lines = perLine(({ id, colour }) => (NIGHT.has(id) ? read(`--${id}`) : resolve(colour)));
-  const palette: Palette = {
+  return {
     paper: read('--paper'),
     river: read('--river'),
     stationInk: read('--station-ink'),
@@ -52,6 +49,41 @@ export function readPalette(root: HTMLElement, night: boolean): Palette {
     tints: perLine(({ id }) => tint(lines[id])),
     edges: perLine(({ id }) => edge(lines[id], night))
   };
+}
+
+// each scheme's palette, resolved once and kept so switching back costs nothing
+const cache = new Map<Scheme, Palette>();
+
+/** The scheme's palette, building it only on a miss; keyed by scheme so nothing stale comes back */
+export function paletteFor(scheme: Scheme, build: () => Palette): Palette {
+  const hit = cache.get(scheme);
+  if (hit) return hit;
+  const palette = build();
+  cache.set(scheme, palette);
+  return palette;
+}
+
+/** Forget both schemes' palettes, say if the tokens themselves ever move */
+export function forgetPalettes() {
+  cache.clear();
+}
+
+/** Tokens hold light-dark(), which only resolves once it lands on a real property */
+function probePalette(root: HTMLElement, night: boolean): Palette {
+  const probe = document.createElement('span');
+  probe.hidden = true;
+  // pinned to the scheme asked for, since the page's own might not have caught up yet
+  probe.style.colorScheme = night ? 'dark' : 'light';
+  root.append(probe);
+  const palette = buildPalette((colour) => {
+    probe.style.color = colour;
+    return getComputedStyle(probe).color;
+  }, night);
   probe.remove();
   return palette;
+}
+
+/** The palette for the map's theme, read through a probe once per scheme and then cached */
+export function readPalette(root: HTMLElement, night: boolean): Palette {
+  return paletteFor(night ? 'dark' : 'light', () => probePalette(root, night));
 }
