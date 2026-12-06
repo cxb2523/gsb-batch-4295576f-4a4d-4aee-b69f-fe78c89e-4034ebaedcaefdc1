@@ -1,4 +1,5 @@
 const KNOWN_CATEGORIES: Record<string, string> = {
+  unknown: "#8899aa",
   "enigma do medo": "#ff3333",
   "o segredo na floresta": "#ffaa00",
   "o segredo na ilha": "#ffeb3b",
@@ -24,6 +25,8 @@ function hash(str: string): number {
   return h;
 }
 
+export const UNKNOWN_CATEGORY = "UNKNOWN";
+
 export function stripCategoryPrefix(category: string): string {
   const prefix = "categoria:";
   if (category.toLowerCase().startsWith(prefix)) {
@@ -32,7 +35,16 @@ export function stripCategoryPrefix(category: string): string {
   return category;
 }
 
+/**
+ * Normalized form used when comparing a node's main category against a
+ * category coming from the page panel (which may or may not keep the
+ * "Categoria:" prefix).
+ */
+export function normalizeCategory(category: string): string {
+  return stripCategoryPrefix(category ?? "").trim().toLowerCase();
+}
+
 export function getCategoryColor(category: string): string {
-  const clean = stripCategoryPrefix(category).toLowerCase();
+  const clean = normalizeCategory(category);
   return KNOWN_CATEGORIES[clean] ?? FALLBACK_COLORS[hash(clean) % FALLBACK_COLORS.length];
 }
