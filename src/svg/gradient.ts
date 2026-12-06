@@ -1,5 +1,25 @@
 import type { SvgGradient } from '~/types/three-types'
 
+/**
+ * Identify a source gradient by its resolved definition rather than by id alone.
+ * Duplicate ids (for example separate `use` instances) or edited definitions can share a name
+ * while describing different ramps; only fully identical source definitions may share an
+ * editing position. `reference` is the paint syntax used to reach the gradient, so it does not
+ * participate in source identity.
+ */
+export function isSameGradientSource(a: SvgGradient | undefined, b: SvgGradient | undefined) {
+  if (!a || !b || a.id !== b.id || a.type !== b.type)
+    return false
+  if (a.definitions.length !== b.definitions.length || a.stops.length !== b.stops.length)
+    return false
+  return a.definitions.every((definition, index) => definition === b.definitions[index])
+    && a.stops.every((stop, index) =>
+      stop.offset === b.stops[index].offset
+      && stop.color === b.stops[index].color
+      && stop.opacity === b.stops[index].opacity,
+    )
+}
+
 /** Sample a point or average the whole ramp in premultiplied sRGB; callers can use the color as opaque filament. */
 export function getGradientPaint(gradient: SvgGradient, position?: number) {
   const stops = gradient.stops

@@ -10,7 +10,7 @@ import { useModelSize } from '../composables/useModelSize'
 import { useSvgLoader } from '../composables/useSvgLoader'
 import { defaultBaseplate, demoBaseplate } from '../model/baseplate'
 import { mergeParts, partSource, splitHole, toggleHole } from '../model/mergeParts'
-import { getGradientBackground, getGradientPaint } from '../svg/gradient'
+import { getGradientBackground, getGradientPaint, isSameGradientSource } from '../svg/gradient'
 import FileDropZone from './FileDropZone.vue'
 import GradientPrintColor from './GradientPrintColor.vue'
 import IconInput from './IconInput.vue'
@@ -599,7 +599,11 @@ function handleColorChange(index: number, color: string) {
   }
 }
 
-/** Match batch color editing while retaining a meaningful position only on the same source ramp. */
+/**
+ * A slider drag recolors only the parts that share the dragged part's exact source ramp.
+ * Same-named gradients with different definitions, and solid parts, keep their own colors
+ * instead of borrowing the sampled position from another part.
+ */
 function handleGradientColorChange(index: number, position: number) {
   const gradient = svgShapes.value[index].sourceGradient
   if (!gradient)
@@ -610,9 +614,11 @@ function handleGradientColorChange(index: number, position: number) {
   const indices = shouldBatchEdit(index) ? selectedShapeIndices.value : [index]
   for (const i of indices) {
     const item = svgShapes.value[i]
+    if (!isSameGradientSource(item.sourceGradient, gradient))
+      continue
     item.color = markRaw(color.clone())
     item.colorOverridden = true
-    item.gradientPosition = item.sourceGradient?.id === gradient.id ? position : undefined
+    item.gradientPosition = position
   }
 }
 

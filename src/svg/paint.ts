@@ -49,9 +49,45 @@ function solidPaint(node: Element, paint: string, fallbackColor: string): SvgPai
   return { color: `#${color.getHexString()}`, opacity, opaque: opacity === 1 }
 }
 
+/** Index every gradient id once per document so scoped lookups stay linear in nesting depth. */
+const documentGradients = new WeakMap<Document, Map<string, Element[]>>()
+
+function gradientIndex(document: Document) {
+  let index = documentGradients.get(document)
+  if (!index) {
+    index = new Map()
+    for (const element of Array.from(document.querySelectorAll('linearGradient[id], radialGradient[id]'))) {
+      const id = element.getAttribute('id')!
+      const entries = index.get(id) ?? []
+      entries.push(element)
+      index.set(id, entries)
+    }
+    documentGradients.set(document, index)
+  }
+  return index
+}
+
+/**
+ * Resolve a reference in the node's tree scope. `use` instances clone their symbol content,
+ * so an instance may own a local definition with the same id as one elsewhere in the document;
+ * the nearest enclosing scope wins, matching SVG's shadow-tree resolution. Duplicate ids are
+ * already invalid SVG, so a definition in a deeper scope is the one the element can see.
+ */
+function findScoped(node: Element, id: string) {
+  const candidates = gradientIndex(node.ownerDocument).get(id)
+  if (!candidates?.length)
+    return
+  for (let scope: Element | null = node; scope; scope = scope.parentElement) {
+    const found = candidates.find(candidate => scope.contains(candidate))
+    if (found)
+      return found
+  }
+  return candidates[0]
+}
+
 /** Preserve each referenced definition, resolving stops independently of Three.js's gradient parser. */
 function readGradient(node: Element, id: string, reference: string): SvgGradient | undefined {
-  let element = node.ownerDocument.getElementById(id)
+  let element = findScoped(node, id)
   if (!element || !['linearGradient', 'radialGradient'].includes(element.localName))
     return
 
@@ -71,7 +107,7 @@ function readGradient(node: Element, id: string, reference: string): SvgGradient
     if (!stopNodes.length)
       stopNodes = Array.from(element.children).filter(child => child.localName === 'stop')
     const href: string | null = element.getAttribute('href') || element.getAttribute('xlink:href')
-    element = href?.startsWith('#') ? node.ownerDocument.getElementById(href.slice(1)) : null
+    element = href?.startsWith('#') ? findScoped(element, href.slice(1)) : undefined
   }
 
   let previousOffset = 0

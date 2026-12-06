@@ -60,6 +60,16 @@ describe('gradient import', () => {
     const parts = load(`<linearGradient id="g">${stops}</linearGradient>`, '<rect width="10" height="10" fill="url(#g)" stroke="url(#g)" stroke-width="2"/>')
     expect(parts).toHaveLength(2)
     expect(parts.every(part => part.color.getHexString() === '800080' && part.sourceGradient?.id === 'g')).toBe(true)
+    expect(parts.every(part => part.sourceGradient?.definitions[0] === parts[0].sourceGradient?.definitions[0])).toBe(true)
+  })
+
+  it('keeps same-named local gradients on separate parts instead of merging their definitions', () => {
+    const parts = load('', `<g><linearGradient id="g">${stops}</linearGradient><rect width="10" height="10" fill="url(#g)" stroke="url(#g)" stroke-width="2"/></g>
+      <g transform="translate(20 0)"><linearGradient id="g"><stop stop-color="lime"/><stop offset="1" stop-color="yellow"/></linearGradient><rect width="10" height="10" fill="url(#g)" stroke="url(#g)" stroke-width="2"/></g>`)
+    expect(parts).toHaveLength(4)
+    expect(parts.map(part => part.color.getHexString())).toEqual(['800080', '800080', '80ff00', '80ff00'])
+    expect(parts.map(part => part.sourceGradient?.id)).toEqual(['g', 'g', 'g', 'g'])
+    expect(parts[0].sourceGradient?.definitions[0]).not.toBe(parts[2].sourceGradient?.definitions[0])
   })
 
   it('does not cut the underlying fill for translucent gradient strokes', () => {

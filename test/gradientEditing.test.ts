@@ -12,24 +12,28 @@ vi.mock('../src/components/ModelRenderer.vue', () => ({
 
 afterEach(() => vi.unstubAllGlobals())
 
-async function mountEditor(gradientType = 'linearGradient', stops = '<stop stop-color="red"/><stop offset="1" stop-color="blue"/>', secondGradient = 'g') {
+async function mountEditorWithMarkup(markup: string) {
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ text: async () => '<svg/>' }))
   const wrapper = mount(SvgTo3D, {
     attachTo: document.body,
     global: { stubs: { BaseplateControls: true, FileDropZone: true, ModelExporter: true } },
   })
   await flushPromises()
-  await wrapper.get('textarea').setValue(`<svg width="30" height="10" xmlns="http://www.w3.org/2000/svg">
+  await wrapper.get('textarea').setValue(markup)
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  const shapes = () => wrapper.getComponent({ name: 'ModelRenderer' }).props('shapes') as ShapeWithColor[]
+  return { wrapper, shapes }
+}
+
+async function mountEditor(gradientType = 'linearGradient', stops = '<stop stop-color="red"/><stop offset="1" stop-color="blue"/>', secondGradient = 'g') {
+  return mountEditorWithMarkup(`<svg width="30" height="10" xmlns="http://www.w3.org/2000/svg">
     <defs><${gradientType} id="g">${stops}</${gradientType}>
       <linearGradient id="other"><stop stop-color="lime"/><stop offset="1" stop-color="yellow"/></linearGradient></defs>
     <rect width="10" height="10" fill="url(#g)"/>
     <rect x="10" width="10" height="10" fill="url(#${secondGradient})"/>
     <rect x="20" width="10" height="10" fill="green"/>
   </svg>`)
-  await wrapper.get('button').trigger('click')
-  await flushPromises()
-  const shapes = () => wrapper.getComponent({ name: 'ModelRenderer' }).props('shapes') as ShapeWithColor[]
-  return { wrapper, shapes }
 }
 
 describe('gradient color editing', () => {
@@ -194,11 +198,124 @@ describe('gradient color editing', () => {
       await inputs[1].trigger('click', { ctrlKey: true })
       await inputs[2].trigger('click', { ctrlKey: true })
       await wrapper.get('input[type="range"]').setValue('0.25')
-      expect(shapes().map(shape => shape.color.getHexString())).toEqual(['bf0040', 'bf0040', 'bf0040'])
+      // Only the dragged part shares its ramp with itself; other sources and solid parts keep their colors.
+      expect(shapes().map(shape => shape.color.getHexString())).toEqual(['bf0040', '80ff00', '008000'])
       expect(shapes().map(shape => shape.gradientPosition)).toEqual([0.25, undefined, undefined])
+      expect(shapes().slice(1).every(shape => !shape.colorOverridden)).toBe(true)
       await wrapper.get('button[aria-label="Reset print color for shape 1"]').trigger('click')
-      expect(shapes().map(shape => shape.color.getHexString())).toEqual(['800080', '80ff00', 'bf0040'])
+      expect(shapes().map(shape => shape.color.getHexString())).toEqual(['800080', '80ff00', '008000'])
       expect(shapes()[1].colorOverridden).toBe(false)
+    }
+    finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('does not share slider positions between parts whose same-named gradients differ', async () => {
+    const { wrapper, shapes } = await mountEditorWithMarkup(`<svg width="30" height="10" xmlns="http://www.w3.org/2000/svg">
+      <g>
+        <linearGradient id="g"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+        <rect width="10" height="10" fill="url(#g)"/>
+      </g>
+      <g transform="translate(20 0)">
+        <linearGradient id="g"><stop stop-color="lime"/><stop offset="1" stop-color="yellow"/></linearGradient>
+        <rect width="10" height="10" fill="url(#g)"/>
+      </g>
+    </svg>`)
+    try {
+      const parts = shapes()
+      expect(parts.map(part => part.sourceGradient?.id)).toEqual(['g', 'g'])
+      expect(parts[0].sourceGradient?.stops).not.toEqual(parts[1].sourceGradient?.stops)
+      expect(parts.map(part => part.color.getHexString())).toEqual(['800080', '80ff00'])
+      // Select both, then drag the first part's slider: the second part must keep its own ramp.
+      const checkboxes = wrapper.findAll<HTMLInputElement>('.shape-row input[type="checkbox"]')
+      await checkboxes[0].setValue(true)
+      await checkboxes[1].setValue(true)
+      await wrapper.get('input[aria-label="Gradient color for shape 1"]').setValue('0.25')
+      expect(parts.map(part => part.color.getHexString())).toEqual(['bf0040', '80ff00'])
+      expect(parts.map(part => part.gradientPosition)).toEqual([0.25, undefined])
+      expect(parts[1].colorOverridden).toBeFalsy()
+      // Editing the second part leaves the first part's remembered position alone.
+      await wrapper.get('input[aria-label="Gradient color for shape 2"]').setValue('0.75')
+      expect(parts.map(part => part.color.getHexString())).toEqual(['bf0040', 'bfff00'])
+      expect(parts.map(part => part.gradientPosition)).toEqual([0.25, 0.75])
+      // The list swatch keeps showing the source ramp, not the printable solid color.
+      expect(wrapper.findAll('.shape-swatch').map(swatch => swatch.attributes('style'))).toEqual([
+        expect.stringContaining('linear-gradient('),
+        expect.stringContaining('linear-gradient('),
+      ])
+    }
+    finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('resets each selected part to its own automatic color when their sources differ', async () => {
+    const { wrapper, shapes } = await mountEditor('linearGradient', '<stop stop-color="red"/><stop offset="80%" stop-color="red"/><stop offset="1" stop-color="blue"/>', 'other')
+    try {
+      expect(shapes().map(shape => shape.color.getHexString())).toEqual(['e6001a', '80ff00', '008000'])
+      // Recolor each ramp through its own slider so both are explicitly overridden.
+      await wrapper.get('input[aria-label="Gradient color for shape 1"]').setValue('0.25')
+      await wrapper.get('input[aria-label="Gradient color for shape 2"]').setValue('0.25')
+      expect(shapes().map(shape => shape.color.getHexString())).toEqual(['ff0000', '40ff00', '008000'])
+      expect(shapes().map(shape => shape.gradientPosition)).toEqual([0.25, 0.25, undefined])
+      const inputs = wrapper.findAll('input[type="color"]')
+      await inputs[0].trigger('click')
+      await inputs[1].trigger('click', { ctrlKey: true })
+      await wrapper.get('button[aria-label="Reset print color for shape 1"]').trigger('click')
+      // Each gradient returns to its own interval-weighted automatic color, not the other ramp's.
+      expect(shapes().map(shape => shape.color.getHexString())).toEqual(['e6001a', '80ff00', '008000'])
+      expect(shapes().slice(0, 2).every(shape => !shape.colorOverridden && shape.gradientPosition === undefined)).toBe(true)
+    }
+    finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('exports filament colors that match each part printable color after editing', async () => {
+    const { wrapper, shapes } = await mountEditor()
+    let group: Group | undefined
+    try {
+      await wrapper.get('input[type="range"]').setValue('0.75')
+      await wrapper.get('button[aria-label="Reset print color for shape 1"]').trigger('click')
+      await wrapper.get('input[type="range"]').setValue('0.25')
+      group = new Group()
+      for (const part of shapes()) {
+        const geometry = new ExtrudeGeometry(part.shape, { depth: part.depth, bevelEnabled: false })
+        group.add(new Mesh(geometry, new MeshPhongMaterial({ color: part.color })))
+      }
+      const archive = await JSZip.loadAsync(await exportTo3MF(group))
+      const settings = JSON.parse(await archive.file('Metadata/project_settings.config')!.async('string'))
+      expect(settings.filament_colour.slice(0, shapes().length)).toEqual(shapes().map(part => `#${part.color.getHexString()}`))
+    }
+    finally {
+      group?.traverse((object) => {
+        if (object instanceof Mesh)
+          (object.geometry as ExtrudeGeometry).dispose()
+      })
+      wrapper.unmount()
+    }
+  })
+
+  it('keeps translucent stroke opacity when its gradient print color is edited', async () => {
+    const { wrapper, shapes } = await mountEditorWithMarkup(`<svg width="20" height="10" xmlns="http://www.w3.org/2000/svg">
+      <defs><linearGradient id="g"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient></defs>
+      <g opacity="0.5"><rect width="10" height="10" fill="green" stroke="url(#g)" stroke-opacity="0.6" stroke-width="2"/></g>
+    </svg>`)
+    try {
+      // The fill part comes first; the expanded stroke part carries the gradient.
+      const strokeIndex = shapes().findIndex(part => part.sourceGradient)
+      expect(strokeIndex).toBe(1)
+      expect(shapes()[0].opacity).toBeCloseTo(0.5)
+      expect(shapes()[strokeIndex].opacity).toBeCloseTo(0.3)
+      const slider = wrapper.get('input[aria-label="Gradient color for shape 2"]')
+      await slider.setValue('0.75')
+      expect(shapes()[strokeIndex].color.getHexString()).toBe('4000bf')
+      expect(shapes()[strokeIndex].gradientPosition).toBe(0.75)
+      expect(shapes()[strokeIndex].opacity).toBeCloseTo(0.3)
+      expect(shapes()[strokeIndex].sourceGradient?.stops.every(stop => stop.opacity === 1)).toBe(true)
+      await wrapper.get('button[aria-label="Reset print color for shape 2"]').trigger('click')
+      expect(shapes()[strokeIndex].opacity).toBeCloseTo(0.3)
     }
     finally {
       wrapper.unmount()

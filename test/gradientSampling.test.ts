@@ -1,9 +1,9 @@
 import type { SvgGradient } from '../src/types/three-types'
 import { describe, expect, it } from 'vitest'
-import { getGradientPaint } from '../src/svg/gradient'
+import { getGradientPaint, isSameGradientSource } from '../src/svg/gradient'
 
-function gradient(stops: SvgGradient['stops']): SvgGradient {
-  return { id: 'g', type: 'linearGradient', reference: 'url(#g)', definitions: [], stops }
+function gradient(stops: SvgGradient['stops'], overrides: Partial<SvgGradient> = {}): SvgGradient {
+  return { id: 'g', type: 'linearGradient', reference: 'url(#g)', definitions: [], stops, ...overrides }
 }
 
 const red = { offset: 0, color: '#ff0000', opacity: 1 }
@@ -41,5 +41,21 @@ describe('printable gradient sampling', () => {
 
   it('restores the interval-weighted automatic color when no position is supplied', () => {
     expect(getGradientPaint(gradient([red, { ...red, offset: 0.8 }, blue])).color).toBe('#e6001a')
+  })
+
+  it('treats only identical resolved definitions as the same source', () => {
+    const definition = '<linearGradient id="g"><stop stop-color="#ff0000"/><stop offset="1" stop-color="#0000ff"/></linearGradient>'
+    const base = gradient([red, blue], { definitions: [definition] })
+    expect(isSameGradientSource(base, { ...base })).toBe(true)
+    expect(isSameGradientSource(base, undefined)).toBe(false)
+    expect(isSameGradientSource(undefined, undefined)).toBe(false)
+    // Same id and stops but a different definition (for example a distinct element) is another source.
+    expect(isSameGradientSource(base, { ...base, definitions: [definition.replace('id="g"', 'id="g" fill="#ff0000"')] })).toBe(false)
+    // Same id and definition but different resolved stops is another ramp too.
+    expect(isSameGradientSource(base, { ...base, stops: [{ ...red }, { ...blue, offset: 0.5 }] })).toBe(false)
+    expect(isSameGradientSource(base, { ...base, type: 'radialGradient' })).toBe(false)
+    expect(isSameGradientSource(base, { ...base, id: 'other' })).toBe(false)
+    // The paint syntax used to reach the definition is not part of the source identity.
+    expect(isSameGradientSource(base, { ...base, reference: 'url("#g")' })).toBe(true)
   })
 })
