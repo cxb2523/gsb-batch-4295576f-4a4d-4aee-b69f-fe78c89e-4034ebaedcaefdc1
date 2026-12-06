@@ -1,4 +1,5 @@
 import { averageBlocks, blockGrid, blockSizeBucket, fitWithin, pixelatedFileName, saveSize } from './pixelate-math.js?v=4';
+import { createImageLoadChain } from './image-load-chain.js?v=1';
 
 const canvas = document.getElementById('canvas');
 const context = canvas.getContext('2d');
@@ -16,15 +17,18 @@ let sourcePixels = null;
 const grid = document.createElement('canvas');
 const gridContext = grid.getContext('2d');
 
-let fileName = 'lil-bub.jpg';
-// The original picture's size, so Save PNG can write it at full resolution.
-let originalWidth = 0;
-let originalHeight = 0;
+// The one committed current image. `null` is the no-picture state, in which the
+// Save button is disabled and its click handler refuses to export. Every field
+// that export or the status line needs lives here and is reset together.
+let current = null;
 
 function render() {
-  if (!sourcePixels) return;
+  // Keep the readout in sync even when there is no picture yet; moving the
+  // slider on an empty page must never throw, and the next loaded image renders
+  // at whatever value the slider currently has.
   const blockSize = Number(blockSizeInput.value);
   blockSizeOutput.value = `${blockSize}px`;
+  if (!sourcePixels) return;
   const { columns, rows } = blockGrid(source.width, source.height, blockSize);
   grid.width = columns;
   grid.height = rows;
@@ -36,49 +40,95 @@ function render() {
   context.drawImage(grid, 0, 0, columns, rows, 0, 0, canvas.width, canvas.height);
 }
 
-function useImage(image, name) {
+// Applies the newest decoded bitmap as the current image. Runs only for the
+// chain's latest generation, so a late older decode can never reach here.
+function commitImage(image, request) {
   const { width, height } = fitWithin(image.width, image.height);
   source.width = width;
   source.height = height;
   sourceContext.drawImage(image, 0, 0, width, height);
   sourcePixels = sourceContext.getImageData(0, 0, width, height).data;
-  originalWidth = image.width;
-  originalHeight = image.height;
-  fileName = name;
-  canvas.setAttribute('aria-label', `${name}, pixelated`);
+  current = {
+    name: request.name,
+    originalWidth: image.width,
+    originalHeight: image.height,
+  };
+  canvas.setAttribute('aria-label', `${request.name}, pixelated`);
   downloadButton.disabled = false;
   render();
+  status.textContent = `Pixelating ${request.name}`;
 }
 
-// After a file that can't be used: drop the old picture so Save can't write it by mistake.
-function clearImage(message) {
+// The message for a reset request: explicit non-image text wins, then the
+// source-specific failure wording.
+function resetMessage(request, error) {
+  if (!request) return '';
+  if (request.emptyMessage) return request.emptyMessage;
+  if (request.kind === 'demo') {
+    return 'The example picture failed to load. Choose your own photo above.';
+  }
+  const detail = error && error.message ? error.message : String(error || 'unknown error');
+  return `Couldn't open ${request.name} as an image (${detail}).`;
+}
+
+// Returns the whole page to the no-picture state in one place: the visible
+// canvas and the export grid are cleared, the button is disabled, and the
+// original size and file name are forgotten. After this, Save cannot write the
+// previous picture even if its handler is invoked directly.
+function resetToEmpty(request, error) {
+  current = null;
   sourcePixels = null;
+  sourceContext.clearRect(0, 0, source.width, source.height);
+  gridContext.clearRect(0, 0, grid.width, grid.height);
   context.clearRect(0, 0, canvas.width, canvas.height);
   canvas.setAttribute('aria-label', 'No picture loaded');
   downloadButton.disabled = true;
-  status.textContent = message;
+  status.textContent = resetMessage(request, error);
 }
 
-async function loadFile(file) {
-  if (!file.type.startsWith('image/')) {
-    clearImage(`${file.name} isn't an image. Pick a JPEG, PNG, WebP or GIF.`);
-    return;
-  }
-  try {
-    // Decodes the file as an image only; nothing in it is ever run or uploaded.
-    const image = await createImageBitmap(file);
-    useImage(image, file.name);
-    image.close();
-    status.textContent = `Pixelating ${file.name}`;
-    window.plausible?.('Photo Loaded');
-  } catch (error) {
-    clearImage(`Couldn't open ${file.name} as an image (${error.message}).`);
-  }
-}
+// All picture sources (user files and the example) go through this one chain.
+const loadChain = createImageLoadChain({
+  commit: commitImage,
+  reset: resetToEmpty,
+});
+
+// Read-only snapshot for automated checks; the UI itself only uses `current`.
+window.__pixelate = Object.freeze({
+  get state() {
+    return current
+      ? { hasImage: true, name: current.name, originalWidth: current.originalWidth, originalHeight: current.originalHeight }
+      : { hasImage: false, name: '', originalWidth: 0, originalHeight: 0 };
+  },
+  get generation() {
+    return loadChain.latestGeneration;
+  },
+});
 
 fileInput.addEventListener('change', () => {
-  const [file] = fileInput.files;
-  if (file) loadFile(file);
+  const file = fileInput.files && fileInput.files[0];
+  if (!file) return;
+  if (!file.type.startsWith('image/')) {
+    // A non-image selection is a new request that immediately supersedes any
+    // decode still in flight and puts the page in the empty state.
+    loadChain.clear({
+      kind: 'file',
+      name: file.name,
+      emptyMessage: `${file.name} isn't an image. Pick a JPEG, PNG, WebP or GIF.`,
+    });
+    return;
+  }
+  // Every selection is a fresh generation; a slow earlier decode is discarded
+  // by the chain even if it resolves after this request.
+  void loadChain
+    .load({
+      kind: 'file',
+      name: file.name,
+      // Decodes the file as an image only; nothing in it is ever run or uploaded.
+      decode: () => createImageBitmap(file),
+    })
+    .then((result) => {
+      if (result.outcome === 'committed') window.plausible?.('Photo Loaded');
+    });
 });
 
 blockSizeInput.addEventListener('input', render);
@@ -86,7 +136,8 @@ blockSizeInput.addEventListener('input', render);
 // Saves at the original photo's size: the block grid is stretched up without smoothing,
 // so the blocks look the same as on screen, just with more pixels each.
 downloadButton.addEventListener('click', () => {
-  if (!sourcePixels) return;
+  if (!current || !sourcePixels) return;
+  const { name, originalWidth, originalHeight } = current;
   const { width, height, capped } = saveSize(originalWidth, originalHeight);
   const output = document.createElement('canvas');
   output.width = width;
@@ -101,7 +152,7 @@ downloadButton.addEventListener('click', () => {
     }
     const link = document.createElement('a');
     link.href = URL.createObjectURL(blob);
-    link.download = pixelatedFileName(fileName);
+    link.download = pixelatedFileName(name);
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 1000);
     status.textContent = capped
@@ -111,12 +162,23 @@ downloadButton.addEventListener('click', () => {
   }, 'image/png');
 });
 
-const demo = new Image();
-demo.addEventListener('load', () => useImage(demo, 'lil-bub.jpg'));
-demo.addEventListener('error', () => {
-  status.textContent = 'The example picture failed to load. Choose your own photo above.';
-});
-demo.src = 'img/lil-bub.jpg';
+// The example picture uses the exact same chain and state as a user choice: its
+// load is just the first generation, so a late example can never overwrite a
+// photo the visitor picked in the meantime.
+function loadExample() {
+  return new Promise((resolve, reject) => {
+    const demo = new Image();
+    demo.addEventListener('load', () => {
+      createImageBitmap(demo).then(resolve, reject);
+    }, { once: true });
+    demo.addEventListener('error', () => {
+      reject(new Error('example image failed to load'));
+    }, { once: true });
+    demo.src = 'img/lil-bub.jpg';
+  });
+}
+
+void loadChain.load({ kind: 'demo', name: 'lil-bub.jpg', decode: loadExample });
 
 // Copy link, for the share row in the footer.
 const copyLinkButton = document.getElementById('copy-link');

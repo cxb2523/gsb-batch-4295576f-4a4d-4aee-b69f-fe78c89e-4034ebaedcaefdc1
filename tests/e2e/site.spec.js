@@ -1,8 +1,9 @@
 import { test, expect } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 
-const fixture = new URL('../../site/img/lil-bub.jpg', import.meta.url).pathname;
+const fixture = fileURLToPath(new URL('../../site/img/lil-bub.jpg', import.meta.url));
 
 function watchForErrors(page) {
   const errors = [];
@@ -117,21 +118,22 @@ test('content stays in the centered column at 2560px', async ({ page }) => {
   }
 });
 
-// Makes a PNG of the given size inside the browser, so tests don't need an image library.
+// Makes a PNG of the given size inside the browser, so tests don't need an image
+// library. A regular canvas is used instead of OffscreenCanvas so the WebKit
+// project can run this too.
 async function makePng(page, width, height) {
-  const base64 = await page.evaluate(async ([w, h]) => {
-    const canvas = new OffscreenCanvas(w, h);
+  const dataUrl = await page.evaluate(([w, h]) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
     const context = canvas.getContext('2d');
     context.fillStyle = '#ff4fd8';
     context.fillRect(0, 0, w / 2, h);
     context.fillStyle = '#2050ff';
     context.fillRect(w / 2, 0, w / 2, h);
-    const bytes = new Uint8Array(await (await canvas.convertToBlob({ type: 'image/png' })).arrayBuffer());
-    let binary = '';
-    for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-    return btoa(binary);
+    return canvas.toDataURL('image/png');
   }, [width, height]);
-  return Buffer.from(base64, 'base64');
+  return Buffer.from(dataUrl.split(',')[1], 'base64');
 }
 
 // Width and height from a PNG's IHDR chunk.
