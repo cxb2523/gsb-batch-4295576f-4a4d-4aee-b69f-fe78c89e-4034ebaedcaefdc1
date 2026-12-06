@@ -36,6 +36,29 @@ Most training utilities treat hyperparameter search as an afterthought — a she
 
 ---
 
+## 📊 Live Training Monitor — runnable in this checkout
+
+The browser canvas now ships a working **image-classification training monitor** (the former self-extracting `index.html` shell has been replaced by the dashboard):
+
+- **Dual-axis curves** — loss (left) and accuracy (right) over the most recent **N rounds** (N configurable, default 12); x-axis ticks are derived strictly from the surviving window points, so evicted rounds can never leave stale ticks.
+- **Confusion-matrix heatmap** — K×K per-class prediction counts; every cell colour is normalised by the **current matrix maximum** (max cell is deepest); class labels update atomically with the matrix; class-count / window / size changes re-allocate the canvas bitmap and rebuild axes with a full clear (no leftover pixels).
+- **High-frequency stream coalescing** — metric pushes faster than the display rate are merged into one `requestAnimationFrame` repaint per frame (live counters: received / rendered / merged / rebuilds).
+- **Lifecycle cleanup** — pause / stop / source EOF cancels rAF, aborts the fetch stream, clears the timer bag, disconnects `ResizeObserver`, and releases canvas context references; restart re-acquires everything.
+- **Local sample data generator** (deterministic seed `20261207`) with a zero-dependency Node NDJSON stream server and a stdlib-only Python equivalent, plus committed JSONL fixtures for fixed-4 / 3→5 class-change / 3 / 5 / 8 class scenarios.
+
+Quick start:
+
+```bash
+node tools/sample_generator.js serve --port 8765   # then open http://127.0.0.1:8765/
+# or just open index.html directly (file://) -> built-in deterministic sample stream
+node --test tests/renderer.test.js                  # 20 logic/renderer tests
+node tools/verify-browser.mjs                      # 13 real-Chrome CDP checks + screenshots
+```
+
+Full reproducible acceptance steps mapped to checks A1–A6 (manual operations, expected observations, console hooks, screenshots) live in **[`docs/ACCEPTANCE.md`](docs/ACCEPTANCE.md)**. Module layout: `src/sampleData.js`, `src/metricsStore.js`, `src/frameScheduler.js`, `src/matrixRenderer.js`, `src/curveChart.js`, `src/metricsStream.js`, `src/monitor.js`, `src/app.js`; tests in `tests/renderer.test.js`.
+
+---
+
 ## 🚀 Feature Gallery
 
 ### 🎛️ Responsive Interactive Canvas
