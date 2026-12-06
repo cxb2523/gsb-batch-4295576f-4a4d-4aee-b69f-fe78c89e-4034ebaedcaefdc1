@@ -8,6 +8,7 @@ import { OceanSim } from './sim/OceanSim';
 import { defaultParams, PRESETS, type PresetName } from './sim/params';
 import { createGui, type GuiState } from './ui/gui';
 import { Stats } from './ui/stats';
+import { ScreenshotExporter } from './ui/screenshot';
 
 const GRID_RADIUS = 9000; // metres
 const MIN_EYE_HEIGHT = 2.5;
@@ -19,6 +20,7 @@ function showError(message: string): void {
   $('fallback-reason').textContent = message;
   $('stats').style.display = 'none';
   $('hint').style.display = 'none';
+  $('export-screenshot-btn').style.display = 'none';
   document.querySelector<HTMLElement>('.lil-gui')?.style.setProperty('display', 'none');
 }
 
@@ -78,12 +80,37 @@ async function main(): Promise<void> {
   controls.maxPolarAngle = Math.PI / 2 - 0.01;
 
   const stats = new Stats($('stats'), adapterName);
-  createGui(params, state, apply);
+
+  // Screenshot export: serialized, frame-synchronized captures through the same
+  // ACES + sRGB output path as the canvas. Clicks/keys only enqueue requests;
+  // the actual capture happens inside the animation loop on the current frame.
+  const exporter = new ScreenshotExporter(renderer);
+  window.__oceanScreenshot = exporter;
+
+  const exportBtn = $('export-screenshot-btn');
+  const exportLabel = $('export-screenshot-label');
+  let lastExportLabel = '';
+  exportBtn.addEventListener('click', () => exporter.request());
+
+  createGui(params, state, apply, () => exporter.request());
 
   window.addEventListener('keydown', (e) => {
     if (e.code === 'Space') {
       params.paused = !params.paused;
       e.preventDefault();
+      return;
+    }
+    // S or Ctrl/Cmd+S exports the current frame. Plain S is ignored while focus is
+    // inside a form control (the preset <select> uses letter keys, sliders too).
+    if (e.code === 'KeyS' && !e.altKey) {
+      const modified = e.ctrlKey || e.metaKey;
+      if (!modified) {
+        const target = e.target as HTMLElement | null;
+        const tag = target?.tagName;
+        if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || target?.isContentEditable) return;
+      }
+      e.preventDefault(); // also suppresses the browser's Ctrl+S "save page"
+      exporter.request();
     }
   });
   window.addEventListener('resize', () => {
@@ -109,6 +136,20 @@ async function main(): Promise<void> {
     sim.update(time, dt);
     renderer.render(scene, camera);
     stats.frame(dtMs, renderer.info.render.triangles, state.preset, params.paused);
+
+    // Capture any queued export using THIS frame's textures/uniforms/camera.
+    // The call only records the capture render and kicks off async readback;
+    // encoding/download finish later without blocking the loop.
+    exporter.tick(scene, camera);
+
+    const exportLabelText = exporter.busy
+      ? exporter.queued > 0 ? `Exporting… (+${exporter.queued})` : 'Exporting…'
+      : exporter.queued > 0 ? `Export ${exporter.queued} queued` : 'Export screenshot';
+    if (exportLabelText !== lastExportLabel) {
+      exportLabel.textContent = exportLabelText;
+      lastExportLabel = exportLabelText;
+      exportBtn.setAttribute('aria-busy', exporter.busy ? 'true' : 'false');
+    }
   });
 }
 

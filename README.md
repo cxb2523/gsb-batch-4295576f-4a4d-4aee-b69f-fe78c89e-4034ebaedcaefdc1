@@ -29,6 +29,7 @@ Three.js would quietly fall back to WebGL 2 without WebGPU, but the FFT needs co
 
 - Drag to orbit, right-drag to pan, scroll to zoom
 - `Space` pauses
+- `S` (or `Ctrl/Cmd+S`), the **Export ocean PNG** button in the panel, or the floating **Export screenshot** button saves the current frame as a timestamped PNG (`webgpu-ocean-YYYYMMDD-HHMMSS-mmm.png`). The export renders the same camera, simulation frame, lighting and ACES/sRGB output as the screen, so the file matches what you see; the loop keeps running and the camera/canvas state are untouched. Exports are serialized, so rapid clicks never interleave frames
 - The panel on the right has the sea state presets plus wind, waves, foam, lighting and time settings
 - `?preset=Calm`, `?preset=Breeze` or `?preset=Storm` in the URL picks the starting sea
 
@@ -46,6 +47,8 @@ src/
   render/sky.ts         sky colour and dome
   render/uniforms.ts    sun, fog and grid uniforms
   ui/gui.ts             lil-gui panel
+  ui/screenshot.ts      frame-synced PNG export, readback and download queue
+  ui/notify.ts          export success/error toasts
   ui/stats.ts           FPS overlay
 ```
 

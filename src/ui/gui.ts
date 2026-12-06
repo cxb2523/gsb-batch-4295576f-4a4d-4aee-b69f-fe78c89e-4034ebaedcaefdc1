@@ -6,9 +6,25 @@ export interface GuiState { preset: PresetName | 'Custom' }
 type NumberKey = { [K in keyof OceanParams]: OceanParams[K] extends number ? K : never }[keyof OceanParams];
 
 // onChange gets true when the initial spectrum has to be rebuilt.
-export function createGui(params: OceanParams, state: GuiState, onChange: (spectrumChanged: boolean) => void): GUI {
+// onExport triggers a PNG capture of the current frame (panel button / shortcut).
+export function createGui(
+  params: OceanParams,
+  state: GuiState,
+  onChange: (spectrumChanged: boolean) => void,
+  onExport: () => void,
+): GUI {
   const gui = new GUI({ title: 'Ocean' });
   const refresh = () => gui.controllersRecursive().forEach((c) => c.updateDisplay());
+
+  // The screenshot action sits at the top of the panel so it is always reachable.
+  const exportController = gui.add({ exportScreenshot: onExport }, 'exportScreenshot').name('Export ocean PNG  [S]');
+  // lil-gui renders function controllers as a plain <button> without a stable class;
+  // tag it so keyboard/automation and styling can target the export action directly.
+  const exportButton =
+    (exportController as unknown as { $button?: HTMLButtonElement }).$button ??
+    gui.domElement.querySelector<HTMLButtonElement>('.controller.function button');
+  exportButton?.setAttribute('id', 'export-gui-btn');
+  exportButton?.setAttribute('data-action', 'export-screenshot');
 
   gui.add(state, 'preset', ['Calm', 'Breeze', 'Storm', 'Custom']).name('sea state').onChange((name: string) => {
     if (name === 'Custom') return;
