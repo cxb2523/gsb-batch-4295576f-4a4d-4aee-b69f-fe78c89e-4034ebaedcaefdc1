@@ -196,7 +196,10 @@ function getEmojiAnimation(condition, iconCode) {
 }
 
 function getCSSVar(name) {
-  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  // Theme variables live on :root for dark mode and on body (.theme-light),
+  // so read from body first to pick up whichever theme is active.
+  const scope = document.body || document.documentElement;
+  return getComputedStyle(scope).getPropertyValue(name).trim();
 }
 
 // ─── 4. STATE ─────────────────────────────────────────────────────────────────
@@ -851,36 +854,50 @@ function drawHourlyChart(canvasId, hourlyItems, tzOffset) {
   }
 }
 
+// Palette for the share card, derived from the resolved theme. `system` is
+// resolved through getResolvedTheme() so the card follows the OS preference.
+function getShareCardPalette() {
+  const dark = getResolvedTheme() === 'dark';
+  const themed = (name, fallback) => getCSSVar(name) || fallback;
+  return {
+    background: themed('--bg2', dark ? '#202020' : '#f0efe9'),
+    border:     themed('--border2', dark ? 'rgba(255, 255, 255, 0.13)' : 'rgba(55, 53, 47, 0.15)'),
+    text:       themed('--text', dark ? '#e8e8e6' : '#37352f'),
+    dim:        themed('--text-dim', dark ? '#9b9b97' : '#6b6b6b'),
+    strong:     themed('--accent', dark ? '#ffffff' : '#37352f'),
+    faint:      dark ? 'rgba(255, 255, 255, 0.2)' : 'rgba(55, 53, 47, 0.3)',
+  };
+}
+
 function drawShareCard(canvasId) {
   const canvas = document.getElementById(canvasId);
-  if (!canvas || !STATE.current) return;
+  if (!canvas || !STATE.current) return false;
   const ctx = canvas.getContext('2d');
+  if (!ctx) return false;
   const W = 600, H = 300;
   canvas.width = W; canvas.height = H;
+  const palette = getShareCardPalette();
 
-  // Background
-  ctx.fillStyle = '#1e1e1e';
+  // Background + subtle border
+  ctx.fillStyle = palette.background;
   ctx.fillRect(0, 0, W, H);
-
-  // Subtle border
-  ctx.strokeStyle = 'rgba(255,255,255,0.1)';
+  ctx.strokeStyle = palette.border;
   ctx.lineWidth = 1;
   ctx.strokeRect(0.5, 0.5, W - 1, H - 1);
 
   const c = STATE.current;
-  const tz = c.timezone;
 
   // City + Date
-  ctx.fillStyle = '#e8e8e6';
+  ctx.fillStyle = palette.text;
   ctx.font = 'bold 22px Inter, sans-serif';
   ctx.textAlign = 'left';
   ctx.fillText(`${c.name}, ${c.sys.country}`, 30, 48);
-  ctx.fillStyle = '#9b9b97';
+  ctx.fillStyle = palette.dim;
   ctx.font = '13px Inter, sans-serif';
   ctx.fillText(new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' }), 30, 70);
 
-  // Big temperature
-  ctx.fillStyle = '#ffffff';
+  // Big temperature (honours the temperature unit setting)
+  ctx.fillStyle = palette.strong;
   ctx.font = `bold 80px 'JetBrains Mono', monospace`;
   ctx.textAlign = 'center';
   ctx.fillText(convertTemp(c.main.temp), W / 2, 170);
@@ -889,17 +906,17 @@ function drawShareCard(canvasId) {
   const emoji = getWeatherEmoji(c.weather[0].icon, c.weather[0].main);
   ctx.font = '36px serif';
   ctx.fillText(emoji, W / 2, 210);
-  ctx.fillStyle = '#9b9b97';
+  ctx.fillStyle = palette.dim;
   ctx.font = '14px Inter, sans-serif';
   ctx.fillText(c.weather[0].description.charAt(0).toUpperCase() + c.weather[0].description.slice(1), W / 2, 232);
 
-  // Stats row
+  // Stats row (wind uses the current wind unit)
   const stats = [
     `💧 ${c.main.humidity}%`,
     `💨 ${convertWind(c.wind.speed * 3.6)}`,
     `UV ${STATE.uv?.value ?? '--'}`,
   ];
-  ctx.fillStyle = '#9b9b97';
+  ctx.fillStyle = palette.dim;
   ctx.font = '13px Inter, sans-serif';
   stats.forEach((s, i) => {
     ctx.textAlign = 'center';
@@ -907,10 +924,148 @@ function drawShareCard(canvasId) {
   });
 
   // Watermark
-  ctx.fillStyle = 'rgba(255,255,255,0.2)';
+  ctx.fillStyle = palette.faint;
   ctx.font = 'bold 11px Inter, sans-serif';
   ctx.textAlign = 'right';
   ctx.fillText('☁ Atmosphere', W - 20, H - 12);
+  return true;
+}
+
+// ─── SHARE CARD RENDER PIPELINE ──────────────────────────────────────────────
+// The preview, the downloaded PNG and the clipboard image all come from the
+// same bitmap. A single render token makes the newest request win so repeated
+// modal opens cannot leave older asynchronous renders behind.
+
+let shareCardRenderSeq = 0;          // last sequence number handed out
+let shareCardActiveSeq = 0;          // sequence number of the render allowed to paint
+let shareCardRenderPromise = null;   // promise of the currently active render
+let shareCardRenderSignature = null; // state snapshot that promise was started for
+let shareCardRenderedSignature = null; // state snapshot the canvas bitmap reflects
+
+function isShareModalOpen() {
+  const modal = document.getElementById('share-modal');
+  if (!modal) return false;
+  return modal.style.display !== 'none' && modal.style.display !== '';
+}
+
+// Invalidate any in-flight render so nothing that started earlier can paint
+// after the modal closes or after a newer request supersedes it. The stale
+// bitmap marker is dropped too, so the next open repaints with final fonts.
+function invalidateShareCardRender() {
+  shareCardActiveSeq = ++shareCardRenderSeq;
+  shareCardRenderPromise = null;
+  shareCardRenderSignature = null;
+  shareCardRenderedSignature = null;
+}
+
+// Everything the rendered card depends on. If any input changes, the bitmap
+// must be repainted before it is exported or copied.
+function getShareCardSignature() {
+  const c = STATE.current;
+  if (!c) return '';
+  let uvValue = null;
+  try { uvValue = STATE.uv?.value ?? null; } catch { uvValue = null; }
+  return JSON.stringify([
+    getResolvedTheme(),
+    STATE.settings.unit,
+    STATE.settings.windUnit,
+    STATE.city,
+    STATE.lastUpdated,
+    c.name,
+    c.sys?.country,
+    c.sys?.id,
+    c.coord?.lat,
+    c.coord?.lon,
+    c.dt,
+    c.main?.temp,
+    c.main?.feels_like,
+    c.main?.humidity,
+    c.wind?.speed,
+    c.wind?.deg,
+    c.weather?.[0]?.icon,
+    c.weather?.[0]?.description,
+    uvValue,
+  ]);
+}
+
+// Renders the share card when (and only when) the modal is open. Resolves to
+// true when a paint matching the given state completed, false otherwise.
+// Joins a matching in-flight render instead of stacking another one.
+function requestShareCardRender() {
+  if (!isShareModalOpen()) return Promise.resolve(false);
+  const canvas = document.getElementById('share-canvas');
+  if (!canvas || !STATE.current) return Promise.resolve(false);
+
+  const signature = getShareCardSignature();
+  if (!shareCardRenderPromise && shareCardRenderedSignature === signature) {
+    return Promise.resolve(true);
+  }
+  if (shareCardRenderPromise && shareCardRenderSignature === signature) {
+    return shareCardRenderPromise;
+  }
+
+  const seq = ++shareCardRenderSeq;
+  shareCardActiveSeq = seq;
+  const fontsPending = Boolean(document.fonts) && document.fonts.status !== 'loaded';
+  const paint = () => {
+    const painted = drawShareCard('share-canvas');
+    if (painted) shareCardRenderedSignature = signature;
+    return painted;
+  };
+  const promise = (async () => {
+    // Paint right away so the preview is never blank. If web fonts are still
+    // loading, repaint once they are ready so the exported bitmap uses the
+    // intended typefaces; when they are already loaded one paint is enough.
+    if (!paint()) return false;
+    if (!fontsPending) return true;
+    try {
+      // Bounded wait: a stuck font request must not block later exports.
+      await Promise.race([
+        document.fonts.ready,
+        new Promise(resolve => setTimeout(resolve, 1500)),
+      ]);
+    } catch { return true; } // keep first paint
+    if (seq !== shareCardActiveSeq) return false; // superseded by a newer request
+    if (!isShareModalOpen()) return false;        // modal closed while waiting
+    if (!STATE.current) return false;
+    if (getShareCardSignature() !== signature) return false; // state changed while waiting
+    return paint();
+  })().finally(() => {
+    if (shareCardRenderPromise === promise) {
+      shareCardRenderPromise = null;
+      shareCardRenderSignature = null;
+    }
+  });
+
+  shareCardRenderPromise = promise;
+  shareCardRenderSignature = signature;
+  return promise;
+}
+
+// Ensures the canvas holds a bitmap painted from the current state, waiting for
+// a same-state render if one is already running. Retries a couple of times if
+// the state changed while fonts were loading.
+async function ensureShareCardRendered() {
+  if (!isShareModalOpen() || !STATE.current) return false;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (!shareCardRenderPromise && shareCardRenderedSignature === getShareCardSignature()) {
+      return true;
+    }
+    if (await requestShareCardRender()) return true;
+  }
+  return false;
+}
+
+// Promise wrapper around canvas.toBlob; resolves to null on failure.
+function shareCanvasToBlob(canvas) {
+  return new Promise(resolve => {
+    if (!canvas || typeof canvas.toBlob !== 'function') { resolve(null); return; }
+    try {
+      canvas.toBlob(blob => resolve(blob || null), 'image/png');
+    } catch {
+      resolve(null);
+    }
+  });
 }
 
 // ─── 8. DOM RENDER FUNCTIONS ──────────────────────────────────────────────────
@@ -1326,6 +1481,14 @@ function renderAll() {
   renderFunStats();
   renderFavorites();
   updateFavoriteButton();
+  refreshShareCardIfOpen();
+}
+
+// Repaint the share preview only while the modal is open; a closed modal never
+// schedules drawing. Callers change state first, so the signature differs.
+function refreshShareCardIfOpen() {
+  if (!isShareModalOpen()) return;
+  requestShareCardRender();
 }
 
 // ─── 9. SETTINGS PANEL ────────────────────────────────────────────────────────
@@ -1356,6 +1519,8 @@ function applyTheme(theme) {
     drawMoonPhase('moon-phase-canvas', moon.phase);
     renderHourlyChart();
   }
+  // Theme colours feed the share card palette; repaint it if it is on screen.
+  refreshShareCardIfOpen();
 }
 
 function openSettings() {
@@ -1843,27 +2008,55 @@ function initKeyboardShortcuts() {
 
 // ─── 15. SHARE MODAL ─────────────────────────────────────────────────────────
 
+function closeShareModal() {
+  const modal = document.getElementById('share-modal');
+  if (!modal) return;
+  modal.style.display = 'none';
+  // Invalidate any in-flight render so nothing paints after the modal closes.
+  invalidateShareCardRender();
+}
+
 function initShareModal() {
-  document.getElementById('share-btn').addEventListener('click', () => {
+  const modal = document.getElementById('share-modal');
+  const canvas = document.getElementById('share-canvas');
+  const shareBtn = document.getElementById('share-btn');
+  const downloadBtn = document.getElementById('download-image-btn');
+  const copyImageBtn = document.getElementById('copy-image-btn');
+
+  shareBtn.addEventListener('click', () => {
     if (!STATE.current) return;
-    drawShareCard('share-canvas');
-    document.getElementById('share-modal').style.display = 'flex';
+    modal.style.display = 'flex';
+    // Repaint from the current state before the preview is shown; a previous
+    // in-flight render must not be allowed to overwrite it.
+    invalidateShareCardRender();
+    requestShareCardRender();
   });
 
-  document.querySelector('.modal-overlay')?.addEventListener('click', () => {
-    document.getElementById('share-modal').style.display = 'none';
-  });
+  document.querySelector('.modal-overlay')?.addEventListener('click', closeShareModal);
+  document.querySelector('.modal-close')?.addEventListener('click', closeShareModal);
 
-  document.querySelector('.modal-close')?.addEventListener('click', () => {
-    document.getElementById('share-modal').style.display = 'none';
-  });
-
-  document.getElementById('download-image-btn').addEventListener('click', () => {
-    const canvas = document.getElementById('share-canvas');
-    const a = document.createElement('a');
-    a.href = canvas.toDataURL('image/png');
-    a.download = `atmosphere-${STATE.city || 'weather'}.png`;
-    a.click();
+  downloadBtn.addEventListener('click', async () => {
+    if (downloadBtn.disabled) return;
+    downloadBtn.disabled = true;
+    try {
+      if (!(await ensureShareCardRendered())) {
+        showTooltip('Preview is still rendering. Try again in a moment.');
+        return;
+      }
+      const blob = await shareCanvasToBlob(canvas);
+      if (!blob) {
+        showTooltip('Could not export the image. Please try again.');
+        return;
+      }
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `atmosphere-${STATE.city || 'weather'}.png`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 0);
+    } finally {
+      downloadBtn.disabled = false;
+    }
   });
 
   document.getElementById('native-share-btn')?.addEventListener('click', async () => {
@@ -1896,16 +2089,31 @@ function initShareModal() {
     }
   });
 
-  document.getElementById('copy-image-btn').addEventListener('click', async () => {
+  copyImageBtn.addEventListener('click', async () => {
+    if (copyImageBtn.disabled) return;
+    copyImageBtn.disabled = true;
     try {
-      const canvas = document.getElementById('share-canvas');
-      canvas.toBlob(async (blob) => {
-        try {
-          await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
-          showTooltip('Copied to clipboard!');
-        } catch { showTooltip('Copy not supported in this browser.'); }
-      });
-    } catch { showTooltip('Copy failed.'); }
+      if (!navigator.clipboard?.write || typeof window.ClipboardItem !== 'function') {
+        showTooltip('Copying images is not supported in this browser.');
+        return;
+      }
+      // Copy the same bitmap that is on screen — render first if state changed.
+      if (!(await ensureShareCardRendered())) {
+        showTooltip('Preview is still rendering. Try again in a moment.');
+        return;
+      }
+      const blob = await shareCanvasToBlob(canvas);
+      if (!blob) {
+        showTooltip('Could not copy the image. Please try again.');
+        return;
+      }
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+      showTooltip('Copied to clipboard!');
+    } catch {
+      showTooltip('Copy failed. Your browser may not allow clipboard images.');
+    } finally {
+      copyImageBtn.disabled = false;
+    }
   });
 }
 
