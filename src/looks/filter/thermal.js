@@ -58,9 +58,19 @@ export default {
     const flare = uniform(0);
 
     // How far each point stands out from what is behind it, at half size: the sensor sees
-    // the picture softer than the screen shows it.
-    const marks = rtt(vec4(vec3(standout(colour.sample(uv()).rgb, ground(uv()))), 1), null, null, { type: HalfFloatType, resolutionScale: 0.5 });
+    // the picture softer than the screen shows it. The buffers are made for the screen the
+    // filter is built on, and `fit` makes them again whenever the screen changes size: a
+    // screen of a new size gets buffers of its own rather than the old ones resized under a
+    // frame that is already reading them.
+    const screenSize = () => [Math.max(1, Math.round(resolution.value.x)), Math.max(1, Math.round(resolution.value.y))];
+    const marks = rtt(
+      vec4(vec3(standout(colour.sample(uv()).rgb, ground(uv()))), 1),
+      ...screenSize(),
+      { type: HalfFloatType, resolutionScale: 0.5 },
+    );
+    marks.setSize(...screenSize());
     const halo = gaussianBlur(marks, 1, 6, { resolutionScale: 0.5 });
+    halo.setSize(marks.renderTarget.width, marks.renderTarget.height);
 
     // The backdrop's heat: warm where it is lit against the palette's background.
     const ambient = (at) => standout(ground(at), background).mul(0.45).add(0.045).add(warmth.mul(0.06));
@@ -109,21 +119,37 @@ export default {
     let level = 0;
     let since = Infinity;
     let spot = 24;
-    function frame({ dt, shared }) {
-      const s = shared.signals;
-      const calm = (shared.still?.value ?? 0) > 0.5;
-      level += ((s.level?.value ?? 0) - level) * (1 - Math.exp(-dt / 1.2));
-      warmth.value = level;
-      flare.value = calm ? 0 : Math.max(flare.value * Math.exp(-dt / 0.2), s.beat?.value ?? 0);
-      // The readouts change a few times a second, as a camera's do.
-      since += dt;
-      if (since < 0.25) return;
-      since = 0;
-      const energy = s.energy?.value ?? 0;
-      spot += (24 + 14 * (s.level?.value ?? 0) + 4 * flare.value - spot) * 0.5 + (Math.random() - 0.5) * 0.2;
+    // The size the half-size buffers and the readouts' texture were last made for.
+    let sized = `${Math.round(resolution.value.x)}x${Math.round(resolution.value.y)}`;
+
+    // The buffers the sensor's softening and the glow are drawn in are sized to the screen.
+    // A newer size lets the old ones go (RenderTarget.setSize frees what was there) and makes
+    // them again at the new size, so the first frame on them is drawn afresh, not read back
+    // from what the screen before it left.
+    function fit(w, h) {
+      // The sensor's marks at half the screen, and the glow's buffers at half of those: the
+      // same shares the blur is given, so the sizes the first frame on them draws hold.
+      marks.setSize(Math.max(1, Math.round(w)), Math.max(1, Math.round(h)));
+      halo.setSize(marks.renderTarget.width, marks.renderTarget.height);
+    }
+
+    // After a change of size (or the filter made again over a different screen) the readouts
+    // start over from the signals as they are now: no old spot carries over, and the first
+    // frame writes the corners afresh.
+    function restart() {
+      since = Infinity;
+      spot = 24;
+    }
+
+    // Refreshes the corners from one moment's numbers, the same ones the heat is drawn with
+    // this frame: the warmth, the flare, and the sound's energy as they stand now.
+    function readouts(energy) {
+      const target = 24 + 14 * level + 4 * flare.value;
+      spot += (target - spot) * 0.5 + (Math.random() - 0.5) * 0.2;
       const top = 33 + 9 * Math.max(energy, level);
       const bottom = 17.5 + 2 * level;
       const now = new Date();
+      const corner = [degrees(spot), degrees(top), degrees(bottom)];
       osd.clear();
       osd.write('tl', 0, `SP ${degrees(spot)}C`);
       osd.write('tl', 1, 'AUTO');
@@ -131,6 +157,42 @@ export default {
       osd.write('br', 0, degrees(bottom));
       osd.write('bl', 1, `${two(now.getHours())}:${two(now.getMinutes())}:${two(now.getSeconds())}`);
       osd.update();
+      // The spot on the crosshair, then the scale's top and bottom limits: all written from
+      // the one reading above.
+      return { spot, top, bottom, level, flare: flare.value, energy, corner };
+    }
+
+    // What the corners last said, for a test to read, and the numbers they were worked out
+    // from: all of one frame's sampling.
+    let shown = null;
+
+    function frame({ dt, shared }) {
+      // A new size is taken before anything else: the buffers the frame draws into are the
+      // ones this screen needs, and the readouts start again from this screen's signals.
+      const w = Math.round(resolution.value.x);
+      const h = Math.round(resolution.value.y);
+      const size = `${w}x${h}`;
+      if (size !== sized) {
+        sized = size;
+        fit(w, h);
+        osd.rebuild();
+        restart();
+      }
+      const s = shared.signals;
+      const calm = (shared.still?.value ?? 0) > 0.5;
+      // The sound as it stands this frame: warmth and flare are brought up to it first, so
+      // everything below works from the one sampling.
+      const heard = s.level?.value ?? 0;
+      const energy = s.energy?.value ?? 0;
+      level += (heard - level) * (1 - Math.exp(-dt / 1.2));
+      warmth.value = level;
+      flare.value = calm ? 0 : Math.max(flare.value * Math.exp(-dt / 0.2), s.beat?.value ?? 0);
+      // The readouts change a few times a second, as a camera's do, and each change takes its
+      // spot, its limits and its energy from the same frame's numbers.
+      since += dt;
+      if (since < 0.25) return;
+      since = 0;
+      shown = readouts(energy);
     }
 
     return {
@@ -141,6 +203,14 @@ export default {
         halo.dispose();
         osd.dispose();
       },
+      // What a test drives and reads: the two uniforms the heat is drawn with, the buffers
+      // they are drawn into, the corners' lettering, and the last refresh's numbers.
+      warmth,
+      flare,
+      marks,
+      halo,
+      osd,
+      readout: () => shown,
     };
   },
 };

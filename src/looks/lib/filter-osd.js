@@ -37,12 +37,18 @@ export function createCorners({ resolution }, { columns = 16, rows = 3, cap = 0.
   canvas.width = blockW * 2;
   canvas.height = blockH * 2;
   const ctx = canvas.getContext('2d');
-  const sheet = new CanvasTexture(canvas);
-  sheet.colorSpace = NoColorSpace;
-  sheet.flipY = false;
-  sheet.generateMipmaps = false;
-  sheet.minFilter = NearestFilter;
-  sheet.magFilter = NearestFilter;
+  // The canvas's texture: every dot is drawn in it afresh when the readouts change, and it is
+  // let go of and made again when the screen does.
+  function sheetNow() {
+    const sheet = new CanvasTexture(canvas);
+    sheet.colorSpace = NoColorSpace;
+    sheet.flipY = false;
+    sheet.generateMipmaps = false;
+    sheet.minFilter = NearestFilter;
+    sheet.magFilter = NearestFilter;
+    return sheet;
+  }
+  let sheet = sheetNow();
   const map = texture(sheet);
 
   // Draws `text` with its first dot's top left corner at (x, y), in the current fill style,
@@ -84,6 +90,15 @@ export function createCorners({ resolution }, { columns = 16, rows = 3, cap = 0.
   const update = () => {
     sheet.needsUpdate = true;
   };
+  // The lettering's texture is let go of, so nothing keeps it, and a fresh one made from the
+  // same canvas takes its place: a screen of a new size reads the new sheet, never the old.
+  const rebuild = () => {
+    const old = sheet;
+    map.value = sheetNow();
+    sheet = map.value;
+    old.dispose();
+    update();
+  };
 
   // The lettering at screen point `at` (0 to 1 from the top left), as display colour and
   // coverage (0 or 1). Each canvas pixel is a whole number of device pixels, and the
@@ -104,5 +119,5 @@ export function createCorners({ resolution }, { columns = 16, rows = 3, cap = 0.
 
   clear();
   update();
-  return { write, clear, update, at, dispose: () => sheet.dispose() };
+  return { write, clear, update, rebuild, at, get sheet() { return map.value; }, dispose: () => map.value.dispose() };
 }
