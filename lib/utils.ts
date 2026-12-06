@@ -22,7 +22,8 @@ export function formatTime(timestamp: number): string {
 }
 
 export function formatTimeAtTimezone(timestamp: number, offsetSeconds?: number): string {
-  if (!timestamp || isNaN(timestamp)) return "--:--"
+  // Note: timestamp 0 is a valid Unix epoch and must be formatted, not treated as missing.
+  if (timestamp == null || Number.isNaN(timestamp)) return "--:--"
   const offset = typeof offsetSeconds === "number" && !isNaN(offsetSeconds) ? offsetSeconds : 0
   const date = new Date((timestamp + offset) * 1000)
   if (isNaN(date.getTime())) return "--:--"
