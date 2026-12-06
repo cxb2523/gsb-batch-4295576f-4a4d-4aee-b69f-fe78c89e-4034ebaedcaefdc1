@@ -7,7 +7,9 @@
         "build": "tsc && vite build",
         "build-pkg": "tsc && vite build --config vite-pkg.config.ts && node buildPkg.js --before && vite build --config vite-pkg.config.ts && node buildPkg.js --after",
         "preview": "vite preview",
-        "resort-const": "node scripts/resortConst.js"
+        "resort-const": "node scripts/resortConst.js",
+        "test:palette": "node --experimental-strip-types --test tests/sh-palette.manager.test.ts",
+        "test:palette:browser": "node --experimental-strip-types tests/browser/run-browser-test.ts"
     },
     "dependencies": {
         "@dimforge/rapier3d-compat": "^0.19.3",

@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8" />
+    <title>SH Palette WebGL Link Test</title>
+    <style>
+        body { font-family: monospace; margin: 12px; background: #111; color: #0f0; }
+        #log { white-space: pre-wrap; font-size: 13px; }
+        .fail { color: #f55; font-weight: bold; }
+        .pass { color: #6f6; }
+    </style>
+</head>
+<body>
+    <div id="log">starting...</div>
+    <script type="module">
+        import * as THREE from 'three';
+        import { ShPaletteTextureManager } from '../../src/reall3d/meshs/splatmesh/ShPaletteTextureManager.ts';
+
+        const logEl = document.getElementById('log');
+        const lines = [];
+        let failures = 0;
+        function log(msg, ok) {
+            lines.push(msg);
+            logEl.textContent = lines.join('\n');
+            if (ok === false) failures++;
+        }
+        function assert(cond, msg) {
+            log(`${cond ? 'PASS' : 'FAIL'}  ${msg}`, cond);
+            if (!cond) throw new Error(msg);
+        }
+        const delay = ms => new Promise(r => setTimeout(r, ms));
+
+        // 真实 WebGL2 渲染器（headless 下由 SwiftShader 软件光栅化）
+        const canvas = document.createElement('canvas');
+        canvas.width = 64;
+        canvas.height = 64;
+        const renderer = new THREE.WebGLRenderer({ canvas, antialias: false });
+        const scene = new THREE.Scene();
+        const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 10);
+        camera.position.z = 1;
+
+        // 最小着色器：与生产一致，用 shPalettesReady 决定采样路径，保证 usampler2D 真实绑定
+        const material = new THREE.ShaderMaterial({
+            uniforms: {
+                shPalettes: { value: null },
+                shPalettesReady: { value: false },
+            },
+            vertexShader: `void main(){ gl_Position = vec4(position, 1.0); }`,
+            fragmentShader: `
+                uniform highp usampler2D shPalettes;
+                uniform bool shPalettesReady;
+                out vec4 fragColor;
+                void main() {
+                    // 两个分支都真实采样 usampler2D，确保纹理被绑定上传并触发 onUpdate（与生产着色器结构一致）
+                    uvec4 t = texture(shPalettes, vec2(0.5));
+                    vec3 sh = (vec3(t.rgb) - 128.0) / 128.0;
+                    float readyBit = shPalettesReady ? 1.0 : 0.0;
+                    fragColor = vec4(readyBit, sh.x * 0.0 + 0.2, 0.0, 1.0);
+                }`,
+            glslVersion: THREE.GLSL3,
+        });
+        const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material);
+        scene.add(quad);
+
+        // 用真实 three.js DataTexture 注入管理器；three.js 无 disposed 属性，用 dispose 事件记录释放
+        const disposedTextures = new Set();
+        const manager = new ShPaletteTextureManager({
+            width: 960,
+            height: 1024,
+            createTexture: (data, w, h) => {
+                const tex = new THREE.DataTexture(data, w, h, THREE.RGBAIntegerFormat, THREE.UnsignedByteType);
+                tex.addEventListener('dispose', () => disposedTextures.add(tex));
+                return tex;
+            },
+            onReadyChange: ready => {
+                material.uniforms.shPalettesReady.value = ready;
+            },
+            onNeedUpdate: () => {},
+        });
+        material.uniforms.shPalettes.value = manager.texture;
+        const isDisposed = tex => disposedTextures.has(tex);
+
+        // 驱动若干帧渲染，让渲染器消费 needsUpdate 并触发真实 onUpdate 回调
+        async function renderFrames(n) {
+            for (let i = 0; i < n; i++) {
+                renderer.render(scene, camera);
+                await delay(16);
+            }
+        }
+        const isDataTexture = t => t && t.isTexture === true && t.image !== undefined;
+        // 与生产 SetupSplatMesh 接线一致：upload 后立即把当前纹理重新绑定到 uniform
+        const uploadAndBind = data => {
+            manager.upload(data);
+            material.uniforms.shPalettes.value = manager.texture;
+        };
+
+        try {
+            log('== WebGL 真实纹理上传链路验证 ==');
+            log(`WebGL2 context: ${renderer.capabilities.isWebGL2 ? 'OK' : 'UNAVAILABLE'}`);
+
+            // 场景1：上传前
+            assert(manager.isReady === false, '场景1 上传前 shPalettesReady === false（逐点模式）');
+            assert(isDataTexture(manager.texture), '场景1 当前纹理为有效 DataTexture（1x1 占位，usampler2D 始终有绑定）');
+            assert(manager.texture.image.width === 1 && manager.texture.image.height === 1, '场景1 占位纹理尺寸 1x1');
+            await renderFrames(2);
+            assert(manager.isReady === false, '场景1 空转渲染后 ready 仍为 false');
+
+            // 场景2：上传后（真实 GPU 上传 onUpdate 回调）
+            const beforeTexture = manager.texture;
+            const palette = new Uint8Array(60).fill(200);
+            uploadAndBind(palette);
+            assert(manager.isReady === false, '场景2 上传发起后、回调前 ready === false（上传期间继续逐点着色）');
+            assert(manager.texture !== beforeTexture, '场景2 uniform 已切换到新纹理对象');
+            assert(manager.texture.image.width === 960 && manager.texture.image.height === 1024, '场景2 新纹理尺寸 960x1024');
+            assert(isDisposed(beforeTexture), '场景2 旧占位纹理已 dispose（无显存泄漏）');
+            await renderFrames(8);
+            assert(manager.isReady === true, '场景2 真实 onUpdate 回调触发后 shPalettesReady === true（调色板启用）');
+            assert(material.uniforms.shPalettesReady.value === true, '场景2 uniform 已同步为 true');
+
+            // 场景3a：同步连续覆盖，最后一次为准（前两份未进入渲染即被释放，仅最后一份会真正上传）
+            // 与生产接线一致：每次 upload 后把管理器当前纹理重新绑定到 uniform
+            const texA = manager.texture;
+            uploadAndBind(new Uint8Array(60).fill(10));
+            const texB = manager.texture;
+            uploadAndBind(new Uint8Array(60).fill(20));
+            const texC = manager.texture;
+            assert(manager.isReady === false, '场景3a 连续上传期间 ready 回到 false');
+            assert(isDisposed(texA) && isDisposed(texB), '场景3a 前两次纹理均已 dispose');
+            assert(manager.texture === texC, '场景3a 当前纹理为最后一次上传的纹理');
+            await renderFrames(8);
+            assert(manager.isReady === true, '场景3a 最后一次上传完成后 ready === true');
+            assert(manager.texture === texC, '场景3a 旧上传结果未覆盖新纹理');
+
+            // 场景3b：先让一份调色板真正上传完成，再发起新上传——验证切换瞬间立即回到逐点模式，
+            // 且旧纹理的迟到 onUpdate 回调会被代次令牌丢弃，只有最后一次上传能重新启用调色板
+            uploadAndBind(new Uint8Array(60).fill(30));
+            const texD = manager.texture;
+            await renderFrames(8);
+            assert(manager.isReady === true, '场景3b texD 上传完成后 ready=true（前置条件）');
+            uploadAndBind(new Uint8Array(60).fill(40));
+            const texE = manager.texture;
+            assert(manager.isReady === false, '场景3b 再次上传瞬间 ready 立即回到 false（无黑屏窗口）');
+            assert(isDisposed(texD), '场景3b 被覆盖的 texD 已 dispose');
+            assert(manager.texture === texE, '场景3b 当前纹理已切换为 texE');
+            await renderFrames(8); // texD 的迟到回调（若有）必须被丢弃，只有 texE 能置 ready
+            assert(manager.isReady === true, '场景3b 仅最后一次上传 texE 的回调能启用调色板');
+            assert(manager.texture === texE, '场景3b 过期回调未覆盖当前纹理');
+
+            // 场景4：空数据
+            const lastTex = manager.texture;
+            uploadAndBind(null);
+            assert(manager.isReady === false, '场景4 空数据后 ready === false（回到逐点模式，不残留）');
+            assert(isDisposed(lastTex), '场景4 上一份调色板纹理已释放');
+            assert(manager.texture.image.width === 1, '场景4 当前纹理回到 1x1 占位纹理');
+            await renderFrames(2);
+            assert(manager.isReady === false, '场景4 空数据渲染后仍保持逐点模式');
+
+            // 清理路径：小场景收尾 + 材质销毁
+            uploadAndBind(new Uint8Array(60).fill(30));
+            await renderFrames(8);
+            assert(manager.isReady === true, '清理前再次上传并就绪');
+            manager.clearImageData();
+            assert(manager.isReady === false, 'clearImageData 后 ready 复位 false');
+            assert(manager.texture.image.data === null, 'clearImageData 清空了纹理 CPU 数据');
+            manager.dispose();
+            assert(manager.isReady === false, 'dispose 后 ready === false');
+            assert(manager.texture === null, 'dispose 后纹理引用清空');
+
+            renderer.dispose();
+            log(`\nALL DONE — failures=${failures}`);
+            document.title = failures === 0 ? 'RESULT:PASS' : 'RESULT:FAIL';
+            window.__testDone = true;
+            window.__testFailures = failures;
+        } catch (err) {
+            log(`\nERROR ${err && err.stack ? err.stack : err}`, false);
+            document.title = 'RESULT:FAIL';
+            window.__testDone = true;
+            window.__testFailures = ++failures;
+        }
+    </script>
+</body>
+</html>

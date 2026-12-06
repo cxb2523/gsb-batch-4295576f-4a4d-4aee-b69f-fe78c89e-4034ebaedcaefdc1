@@ -170,6 +170,7 @@ import WatermarkEffect from './shaders/chunks/WatermarkEffect.glsl';
 import { SplatFile } from '../../modeldata/SplatTiles';
 import { SplatGpuCache } from './SplatGpuCache';
 import { isMobile, QualityLevels } from '../../utils/GlobalConstants';
+import { ShPaletteTextureManager } from './ShPaletteTextureManager';
 
 export function setupSplatMesh(events: Events) {
     let disposed = false;
@@ -358,11 +359,16 @@ export function setupSplatMesh(events: Events) {
         dataTextureSh3.needsUpdate = true;
         material.uniforms[VarSplatShTexture3].value = dataTextureSh3;
 
-        const dataShPalettes = new Uint8Array(4);
-        dataShPalettes.fill(128);
-        let dataTextureShPalettes = new DataTexture(dataShPalettes, 1, 1, RGBAIntegerFormat, UnsignedByteType);
-        dataTextureShPalettes.internalFormat = 'RGBA8UI';
-        dataTextureShPalettes.needsUpdate = true;
+        // 球谐调色板纹理状态机：保证“上传完成后才启用”，空数据/失败/清理时一律保持逐点模式
+        const shPaletteManager = new ShPaletteTextureManager({
+            width: PalettesWidth,
+            height: 1024,
+            createTexture: (data: Uint8Array<ArrayBuffer>, width: number, height: number) =>
+                new DataTexture(data, width, height, RGBAIntegerFormat, UnsignedByteType),
+            onReadyChange: (ready: boolean) => fire(SplatUpdateShPalettesReady, ready),
+            onNeedUpdate: () => fire(NotifyViewerNeedUpdate),
+        });
+        let dataTextureShPalettes = shPaletteManager.texture;
         material.uniforms[VarShPalettes].value = dataTextureShPalettes;
 
         let isLastEmpty: boolean = false;
@@ -460,21 +466,11 @@ export function setupSplatMesh(events: Events) {
             fire(NotifyViewerNeedUpdate);
         });
 
-        on(SplatUpdateShPalettesTexture, async (ui8s: Uint8Array) => {
-            if (!ui8s || !ui8s.length) return;
-
-            const height = 1024;
-            const dataShPalettes = new Uint8Array(PalettesWidth * height * 4);
-            dataShPalettes.fill(128);
-            dataShPalettes.set(ui8s);
-            const dataTexture = new DataTexture(dataShPalettes, PalettesWidth, height, RGBAIntegerFormat, UnsignedByteType);
-            dataTextureShPalettes.internalFormat = 'RGBA8UI';
-            dataTexture.onUpdate = () => fire(SplatUpdateShPalettesReady);
-            dataTexture.needsUpdate = true;
-            material.uniforms[VarShPalettes].value = dataTexture;
-            dataTextureShPalettes?.dispose();
-            dataTextureShPalettes = dataTexture;
-            fire(NotifyViewerNeedUpdate);
+        on(SplatUpdateShPalettesTexture, (ui8s: Uint8Array) => {
+            // 空数据或上传失败时状态机内部保持逐点模式，不会进入无着色状态
+            shPaletteManager.upload(ui8s);
+            dataTextureShPalettes = shPaletteManager.texture;
+            material.uniforms[VarShPalettes].value = dataTextureShPalettes;
         });
 
         on(GetSplatMaterial, () => material);
@@ -643,7 +639,10 @@ export function setupSplatMesh(events: Events) {
                 dataTexture1.image.data = null;
                 dataTextureSh12.image.data = null;
                 dataTextureSh3.image.data = null;
-                dataTextureShPalettes.image.data = null;
+                // 清空调色板 CPU 数据并复位就绪标志，重新添加模型时回到逐点模式
+                shPaletteManager.clearImageData();
+                dataTextureShPalettes = shPaletteManager.texture;
+                material.uniforms[VarShPalettes].value = dataTextureShPalettes;
             },
             true,
         );
@@ -656,7 +655,11 @@ export function setupSplatMesh(events: Events) {
                 dataTexture1?.dispose();
                 dataTextureSh12?.dispose();
                 dataTextureSh3?.dispose();
-                dataTextureShPalettes?.dispose();
+                // 销毁调色板纹理并复位就绪标志，避免残留上一份调色板
+                shPaletteManager.dispose();
+                dataTextureShPalettes = null;
+                material.uniforms[VarShPalettes].value = null;
+                material.uniforms[VarShPalettesReady].value = false;
             },
             true,
         );
