@@ -12,65 +12,173 @@
 
 // Theme: 'night' (default) or 'colorblind' — a deuteranopia-oriented palette
 // (Okabe-Ito based) that never leans on red-vs-green. Picked at load from
-// ?theme= or localStorage; the legend regenerates from whatever is active.
-export const THEME = (() => {
+// ?theme= or localStorage; setTheme() switches it at runtime and the palette
+// objects below are updated IN PLACE, so every existing importer sees the
+// new colors without a page reload.
+export function cssHex(n) {
+  return '#' + (n >>> 0).toString(16).padStart(6, '0');
+}
+
+const NIGHT_PROFILE = {
+  protoColors: {
+    HTTPS:  0x10b981, // emerald — encrypted web (incl. QUIC)
+    HTTP:   0xf97316, // orange  — cleartext web (deliberately "warning" colored)
+    DNS:    0xfacc15, // yellow
+    ICMP:   0xf1f5f9, // white   — police cars
+    SSH:    0x38bdf8, // sky
+    RDP:    0x818cf8, // indigo
+    SNMP:   0x2dd4bf, // teal
+    DHCP:   0xa3e635, // lime
+    NTP:    0x22d3ee, // cyan
+    SYSLOG: 0xd946ef, // fuchsia
+    VPN:    0x8b5cf6, // violet
+    MAIL:   0x0891b2, // dark cyan
+    SMB:    0xfb7185, // rose
+    FTP:    0xf43f5e, // crimson
+    TCP:    0x94a3b8, // slate — unclassified TCP (also TCP control bodies)
+    UDP:    0xc4b5fd, // lavender — unclassified UDP
+    ARP:    0xd6d3d1, // warm gray
+    OTHER:  0x64748b,
+  },
+  // TCP control car body colors (opening / accepted / closing / reset)
+  flagColors: { S: 0xfbbf24, SA: 0x4ade80, F: 0xc084fc, FA: 0xc084fc, R: 0xf87171, RA: 0xf87171 },
+  failRed: 0xef4444,
+  // police light bar alternates between these two strobe colors
+  strobe: { red: 0xef4444, blue: 0x3b82f6 },
+  // road furniture: asphalt/median, painted markings and glowing edges
+  road: {
+    asphalt: 0x111a2b,
+    median: 0x0a1020,
+    centerLine: 0x312e81,
+    edgeIn: 0x0e7490,   // +X side (inbound)
+    edgeOut: 0x86198f,  // -X side (outbound)
+    innerEdge: 0x475569,
+    dash: '#aab4cc',
+    paint: '#cbd5e1',
+  },
+};
+
+const COLORBLIND_PROFILE = {
+  protoColors: {
+    HTTPS:  0x0072b2, // blue
+    HTTP:   0xe69f00, // orange
+    DNS:    0xf0e442, // yellow
+    ICMP:   0xf1f5f9, // white
+    SSH:    0x56b4e9, // sky
+    RDP:    0xcc79a7, // mauve
+    SNMP:   0x009e73, // teal-green
+    DHCP:   0x35c297,
+    NTP:    0x88ccee,
+    SYSLOG: 0xaa4499,
+    VPN:    0x7c6fd0,
+    MAIL:   0x44aa99,
+    SMB:    0xddaa33,
+    FTP:    0xb85c7a,
+    TCP:    0x94a3b8,
+    UDP:    0xbbbbdd,
+    ARP:    0xd6d3d1,
+    OTHER:  0x64748b,
+  },
+  flagColors: { S: 0xe69f00, SA: 0x56b4e9, F: 0xcc79a7, FA: 0xcc79a7, R: 0xd55e00, RA: 0xd55e00 },
+  failRed: 0xd55e00,
+  strobe: { red: 0xd55e00, blue: 0x0072b2 },
+  road: {
+    asphalt: 0x111a2b,
+    median: 0x0a1020,
+    centerLine: 0x0072b2,
+    edgeIn: 0x56b4e9,   // sky — no cyan/fuchsia red-green confusions
+    edgeOut: 0xcc79a7,  // mauve
+    innerEdge: 0x94a3b8,
+    dash: '#cbd5e1',
+    paint: '#e2e8f0',
+  },
+};
+
+const PROFILES = { night: NIGHT_PROFILE, colorblind: COLORBLIND_PROFILE };
+
+function detectTheme() {
   try {
     const q = new URLSearchParams(location.search).get('theme');
     return (q ?? localStorage.getItem('ph-theme')) === 'colorblind' ? 'colorblind' : 'night';
   } catch {
     return 'night';
   }
-})();
-const CB = THEME === 'colorblind';
+}
 
-export const PROTO_COLORS = CB ? {
-  HTTPS:  0x0072b2, // blue
-  HTTP:   0xe69f00, // orange
-  DNS:    0xf0e442, // yellow
-  ICMP:   0xf1f5f9, // white
-  SSH:    0x56b4e9, // sky
-  RDP:    0xcc79a7, // mauve
-  SNMP:   0x009e73, // teal-green
-  DHCP:   0x35c297,
-  NTP:    0x88ccee,
-  SYSLOG: 0xaa4499,
-  VPN:    0x7c6fd0,
-  MAIL:   0x44aa99,
-  SMB:    0xddaa33,
-  FTP:    0xb85c7a,
-  TCP:    0x94a3b8,
-  UDP:    0xbbbbdd,
-  ARP:    0xd6d3d1,
-  OTHER:  0x64748b,
-} : {
-  HTTPS:  0x10b981, // emerald — encrypted web (incl. QUIC)
-  HTTP:   0xf97316, // orange  — cleartext web (deliberately "warning" colored)
-  DNS:    0xfacc15, // yellow
-  ICMP:   0xf1f5f9, // white   — police cars
-  SSH:    0x38bdf8, // sky
-  RDP:    0x818cf8, // indigo
-  SNMP:   0x2dd4bf, // teal
-  DHCP:   0xa3e635, // lime
-  NTP:    0x22d3ee, // cyan
-  SYSLOG: 0xd946ef, // fuchsia
-  VPN:    0x8b5cf6, // violet
-  MAIL:   0x0891b2, // dark cyan
-  SMB:    0xfb7185, // rose
-  FTP:    0xf43f5e, // crimson
-  TCP:    0x94a3b8, // slate — unclassified TCP (also TCP control bodies)
-  UDP:    0xc4b5fd, // lavender — unclassified UDP
-  ARP:    0xd6d3d1, // warm gray
-  OTHER:  0x64748b,
-};
+// Mutable in place (see setTheme) so every module that imported these
+// object references keeps seeing the active palette.
+export const PROTO_COLORS = {};
+export const PROTO_CSS = {};
+export const FLAG_COLORS = {};
+export const LANE_REPR = {};
+export const ROAD_COLORS = {};
+export const POLICE_STROBE = {};
+export let FAIL_RED = 0xef4444;
+export let THEME = detectTheme();
 
-export const PROTO_CSS = Object.fromEntries(
-  Object.entries(PROTO_COLORS).map(([k, v]) => [k, '#' + v.toString(16).padStart(6, '0')])
-);
+function replaceInto(target, source) {
+  for (const key of Object.keys(target)) delete target[key];
+  Object.assign(target, source);
+}
 
-// TCP control car body colors (opening / accepted / closing / reset)
-export const FLAG_COLORS = CB
-  ? { S: 0xe69f00, SA: 0x56b4e9, F: 0xcc79a7, FA: 0xcc79a7, R: 0xd55e00, RA: 0xd55e00 }
-  : { S: 0xfbbf24, SA: 0x4ade80, F: 0xc084fc, FA: 0xc084fc, R: 0xf87171, RA: 0xf87171 };
+function applyProfile(name) {
+  const p = PROFILES[name] ?? PROFILES.night;
+  replaceInto(PROTO_COLORS, p.protoColors);
+  replaceInto(PROTO_CSS, Object.fromEntries(
+    Object.entries(PROTO_COLORS).map(([k, v]) => [k, cssHex(v)]),
+  ));
+  replaceInto(FLAG_COLORS, p.flagColors);
+  replaceInto(POLICE_STROBE, p.strobe);
+  replaceInto(ROAD_COLORS, p.road);
+  FAIL_RED = p.failRed;
+  // Lane representative colors are DERIVED, never a second hardcoded table.
+  replaceInto(LANE_REPR, {
+    WEB: PROTO_COLORS.HTTPS, DNS: PROTO_COLORS.DNS, MGMT: PROTO_COLORS.SSH,
+    INFRA: PROTO_COLORS.SNMP, FILE: PROTO_COLORS.SMB, OTHER: PROTO_COLORS.TCP,
+    ICMP: PROTO_COLORS.ICMP,
+  });
+}
+
+/**
+ * Runtime theme switch (no reload). Mutates the exported palette objects in
+ * place and returns the active theme name. Only colors change — callers are
+ * responsible for re-applying them to live instances/materials.
+ */
+export function setTheme(name) {
+  const next = PROFILES[name] ? name : 'night';
+  THEME = next;
+  applyProfile(next);
+  try { localStorage.setItem('ph-theme', next); } catch { /* private mode */ }
+  try {
+    const url = new URL(location.href);
+    if (url.searchParams.has('theme')) {
+      url.searchParams.set('theme', next);
+      history.replaceState(null, '', url);
+    }
+  } catch { /* no location (tests) */ }
+  return THEME;
+}
+
+export function getTheme() { return THEME; }
+
+/** Color for a vehicle's color SOURCE descriptor (never a cached value). */
+export function colorForSpec(spec) {
+  if (!spec) return PROTO_COLORS.OTHER;
+  if (spec.type === 'flag') return FLAG_COLORS[spec.flag] ?? FLAG_COLORS.S;
+  if (spec.type === 'fail') return FAIL_RED;
+  return PROTO_COLORS[spec.proto] ?? PROTO_COLORS.OTHER;
+}
+
+/** Roadside-breakdown color looked up by failure CATEGORY on every recolor.
+ *  Red = refused / NXDOMAIN / SERVFAIL, amber = unanswered (half-open or
+ *  DNS timeout). Amber reuses the opening-SYN flag color so the failure
+ *  language stays inside the one palette. */
+export function flareColor(kind) {
+  if (kind === 'refused' || kind === 'nxdomain' || kind === 'servfail') return FAIL_RED;
+  return FLAG_COLORS.S;
+}
+
+applyProfile(THEME);
 
 // Lane speed = world units/sec for EVERY vehicle in that lane (see header).
 export const LANES = [
@@ -173,27 +281,6 @@ export const FLAG_NAMES = {
   F: 'FIN', S: 'SYN', R: 'RST', P: 'PSH', A: 'ACK', U: 'URG', E: 'ECE', C: 'CWR',
 };
 
-// Failure tint shared by DNS-failure motorcycles, ICMP error cruisers,
-// retransmissions, and shoulder wrecks. Vermillion under the CB theme.
-export const FAIL_RED = CB ? 0xd55e00 : 0xef4444;
-
-// Representative color per lane, for the stacked scrubber histogram.
-export const LANE_REPR = {
-  WEB: PROTO_COLORS.HTTPS, DNS: PROTO_COLORS.DNS, MGMT: PROTO_COLORS.SSH,
-  INFRA: PROTO_COLORS.SNMP, FILE: PROTO_COLORS.SMB, OTHER: PROTO_COLORS.TCP,
-  ICMP: PROTO_COLORS.ICMP,
-};
-
-/** Broadcast / multicast destination (L2 or L3). */
-export function isBroadcast(p) {
-  if (p.dmac === 'ff:ff:ff:ff:ff:ff') return true;
-  const d = p.dst ?? '';
-  if (d === '255.255.255.255') return true;
-  const first = parseInt(d, 10);
-  if (first >= 224 && first <= 239) return true;
-  return d.includes(':') && d.toLowerCase().startsWith('ff');
-}
-
 // Rows for the auto-generated legend (color always = PROTO_COLORS).
 export const LEGEND = [
   { proto: 'DNS',   text: 'DNS — motorcycles (fast lane)' },
@@ -208,5 +295,15 @@ export const LEGEND = [
   { proto: 'UDP',   text: 'Other UDP — drones (airborne)' },
   { proto: 'TCP',   text: 'Other TCP — sedans' },
   { proto: 'ARP',   text: 'ARP/L2 — maintenance carts' },
-  { css: '#ef4444', text: 'Red bodies = failures (NXDOMAIN/SERVFAIL bikes, ICMP errors)' },
+  { fail: true,     text: 'Failure bodies = failures (NXDOMAIN/SERVFAIL bikes, ICMP errors, retransmissions)' },
 ];
+
+/** Broadcast / multicast destination (L2 or L3). */
+export function isBroadcast(p) {
+  if (p.dmac === 'ff:ff:ff:ff:ff:ff') return true;
+  const d = p.dst ?? '';
+  if (d === '255.255.255.255') return true;
+  const first = parseInt(d, 10);
+  if (first >= 224 && first <= 239) return true;
+  return d.includes(':') && d.toLowerCase().startsWith('ff');
+}

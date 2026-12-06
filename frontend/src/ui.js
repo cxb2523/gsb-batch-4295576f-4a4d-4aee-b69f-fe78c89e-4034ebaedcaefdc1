@@ -1,7 +1,9 @@
 // DOM overlay: mode tabs, capture controls, stats dashboard, TCP health,
 // packet/convoy/flare detail panel, playback bar, toasts. Pure view layer —
 // main.js supplies callbacks. The legend is generated from config.js so its
-// colors are, by construction, the colors used on the road.
+// colors are, by construction, the colors used on the road. Palette lookups
+// happen at render time, so applyTheme() can recolor the whole overlay
+// without a reload.
 import { FAIL_RED, FLAG_COLORS, FLAG_NAMES, LEGEND, PROTO_CSS, THEME, isBroadcast } from './config.js';
 
 const hex = (n) => '#' + n.toString(16).padStart(6, '0');
@@ -96,13 +98,9 @@ export class UI {
     });
     this.el['btn-shot'].addEventListener('click', () => this.cb.onScreenshot());
 
-    // colorblind-safe palette toggle
-    const themeBtn = this.el['btn-theme'];
-    if (THEME === 'colorblind') {
-      themeBtn.classList.add('bg-cyan-500/20', 'text-cyan-300', 'border-cyan-500/50');
-      themeBtn.title = 'colorblind-safe palette ON — click for the night palette';
-    }
-    themeBtn.addEventListener('click', () => this.cb.onThemeToggle());
+    // colorblind-safe palette toggle (runtime — see applyTheme)
+    this.el['btn-theme'].addEventListener('click', () => this.cb.onThemeToggle());
+    this.syncThemeButton();
 
     // health rows drill down into recent evidence
     const drill = {
@@ -133,6 +131,36 @@ export class UI {
   /** Freeze-frame indicator for live mode. */
   setFrozen(frozen) {
     this.el['frozen-pill'].classList.toggle('hidden', !frozen);
+  }
+
+  /** Reflect the active palette on the CB button (no-op state change cost). */
+  syncThemeButton() {
+    const btn = this.el['btn-theme'];
+    const cb = THEME === 'colorblind';
+    btn.classList.toggle('bg-cyan-500/20', cb);
+    btn.classList.toggle('text-cyan-300', cb);
+    btn.classList.toggle('border-cyan-500/50', cb);
+    btn.title = cb
+      ? 'colorblind-safe palette ON — click for the night palette'
+      : 'toggle colorblind-safe palette';
+  }
+
+  /** Runtime theme switch: regenerate every palette-driven DOM view in place.
+   *  (Canvas widgets re-read the palette on their next draw, so the road and
+   *  sparkline follow automatically.) */
+  applyTheme() {
+    this.buildLegend();
+    this.syncThemeButton();
+    // Repaint detail / stats views that captured hex colors at render time.
+    if (this._lastStats) {
+      const [s, flow, dns] = this._lastStats;
+      this.renderStats(s, flow, dns);
+    }
+    if (this._lastDetail) this.showDetail(this._lastDetail);
+    // The scrubber is a canvas: paused replay skips updatePlayback's redraw,
+    // so force it once here to pick up the new lane/failure colors.
+    this._lastT = undefined;
+    if (this._lastPlayback) this.updatePlayback(this._lastPlayback);
   }
 
   /** Glanceable verdict: 'ok' | 'degraded' | 'problem' + reason list. */
@@ -171,7 +199,7 @@ export class UI {
   buildLegend() {
     const rows = LEGEND.map((l) => `
       <div><i class="inline-block w-2.5 h-2.5 rounded-sm mr-1.5 align-middle"
-              style="background:${l.css ?? PROTO_CSS[l.proto]}"></i>${esc(l.text)}</div>`);
+              style="background:${l.fail ? hex(FAIL_RED) : PROTO_CSS[l.proto]}"></i>${esc(l.text)}</div>`);
     rows.push(`
       <div class="mt-1 text-slate-400">🚦 Control cars (whole body =
         <span style="color:${hex(FLAG_COLORS.S)}">opening</span> ·
@@ -179,7 +207,7 @@ export class UI {
         <span style="color:${hex(FLAG_COLORS.F)}">closing</span> ·
         <span style="color:${hex(FLAG_COLORS.R)}">reset</span>)</div>
       <div class="text-slate-400">🚨 Breakdowns on the shoulder = failures
-        (<span class="text-amber-300">no answer</span> ·
+        (<span style="color:${hex(FLAG_COLORS.S)}">no answer</span> ·
         <span style="color:${hex(FAIL_RED)}">refused / bad name</span>) — repeats grow them; click for the story</div>
       <div class="text-slate-500 mt-1">right side → inbound · left side → outbound · ×N road-train = burst · lane glow = load</div>
       <div class="text-slate-500">⏱ same-lane spacing = real inter-arrival timing · click a vehicle or talker to spotlight</div>`);
@@ -224,6 +252,7 @@ export class UI {
 
   updatePlayback(pb) {
     if (!pb.loaded) return;
+    this._lastPlayback = pb; // cached so applyTheme() can force a redraw
     // called every frame — skip everything when nothing changed (paused),
     // and cache the Intl-formatted date per second (toLocale* is costly)
     if (this._lastT === pb.t && !this.scrubbing) return;
@@ -242,6 +271,7 @@ export class UI {
   }
 
   renderStats(s, flow, dns) {
+    this._lastStats = [s, flow, dns]; // cached so applyTheme() can repaint
     this.el['stat-bw-in'].textContent = fmtBps(s.bpsIn);
     this.el['stat-bw-out'].textContent = fmtBps(s.bpsOut);
     this.el['stat-total'].textContent =
@@ -310,6 +340,7 @@ export class UI {
   }
 
   showDetail(meta) {
+    this._lastDetail = meta ?? null; // cached so applyTheme() can repaint
     if (!meta) { this.el['detail-panel'].classList.add('hidden'); return; }
     let html;
     if (meta.flowEvent) html = this.flowDetail(meta);

@@ -16,8 +16,8 @@
 // Every packet always counts in the dashboard stats; only visuals aggregate.
 import * as THREE from 'three';
 import {
-  FAIL_RED, FLAG_COLORS, HALF_LEN, HIGHWAY, LANES, LANE_REPR, LANE_SPEED,
-  PROTO_COLORS, TYPE_SPECS, flowKeyOf, laneFor, sublaneX, vehicleTypeFor,
+  HALF_LEN, HIGHWAY, LANES, LANE_REPR, LANE_SPEED,
+  TYPE_SPECS, colorForSpec, flowKeyOf, laneFor, sublaneX, vehicleTypeFor,
 } from './config.js';
 import { FlarePool, LabelPool, VehiclePool } from './vehicles.js';
 
@@ -78,7 +78,7 @@ export class TrafficController {
         strip.position.set(laneX[lane.key][dirKey], 0.045, 0);
         strip.raycast = () => {};
         scene.add(strip);
-        this.glow.push({ key: `${lane.key}|${dirKey}`, mat });
+        this.glow.push({ key: `${lane.key}|${dirKey}`, lane: lane.key, mat });
       }
     }
   }
@@ -154,8 +154,10 @@ export class TrafficController {
     return -1;
   }
 
-  /** Common placement path. Returns the spawned rec, or null when full. */
-  place(type, lane, dirKey, { color, beaconColor, scaleL = 1, meta }) {
+  /** Common placement path. Returns the spawned rec, or null when full.
+   *  `colorSpec` is the palette SOURCE ({type:'proto'|'flag'|'fail', ...});
+   *  the concrete color is resolved at spawn and re-resolved on theme switch. */
+  place(type, lane, dirKey, { colorSpec, beaconColor, scaleL = 1, meta }) {
     const spec = TYPE_SPECS[type];
     const len = spec.len * scaleL;
     const laneKey = `${lane}|${dirKey}`;
@@ -168,7 +170,7 @@ export class TrafficController {
       // same lane speed still means drones never overlap their own kind
       // longitudinally if spawned apart; altitude varies the rest
       const rec = this.pools.drone.spawn({
-        x: center + (Math.random() - 0.5) * 2.4, dirSign, speed, color, scaleL, meta,
+        x: center + (Math.random() - 0.5) * 2.4, dirSign, speed, colorSpec, scaleL, meta,
         len: spec.len, yBase: 3.0 + Math.random() * 2.4,
       });
       this.afterSpawn(this.pools.drone, rec, lane, dirKey, -1);
@@ -179,7 +181,7 @@ export class TrafficController {
     if (sub === -1) return null;
     const rec = this.pools[type].spawn({
       x: sublaneX(center, dirKey, sub) + (Math.random() - 0.5) * 0.7,
-      dirSign, speed, color, scaleL, meta, len: spec.len, yBase: 0,
+      dirSign, speed, colorSpec, scaleL, meta, len: spec.len, yBase: 0,
       beaconColor,
     });
     this.tails.set(`${laneKey}|${sub}`, rec);
@@ -193,12 +195,12 @@ export class TrafficController {
     rec.dir = dirKey;
     rec.sub = sub;
     this.spawned++;
-    if (this.highlightKey) pool.tint(rec.idx, this.displayColor(rec));
+    if (this.highlight) pool.tint(rec.idx, this.displayColor(rec));
   }
 
   spawnVehicle(pkt, lane = laneFor(pkt)) {
     const type = vehicleTypeFor(pkt);
-    let color = PROTO_COLORS[pkt.proto] ?? PROTO_COLORS.OTHER;
+    let colorSpec = { type: 'proto', proto: pkt.proto ?? 'OTHER' };
     let beaconColor;
     if (type === 'signal') {
       // whole body takes the flag color — readable at any distance:
@@ -206,23 +208,23 @@ export class TrafficController {
       // purple = closing (FIN), red = reset (RST)
       const flag = pkt.flags.includes('R') ? 'R' : pkt.flags.includes('F') ? 'F'
         : pkt.flags.includes('A') ? 'SA' : 'S';
-      color = FLAG_COLORS[flag];
+      colorSpec = { type: 'flag', flag };
       beaconColor = 0xffffff;
     } else if (type === 'police') {
       const v6 = !!pkt.src && pkt.src.includes(':');
       const err = pkt.icmp_type != null
         && (v6 ? ICMP_ERR_V6 : ICMP_ERR_V4).has(pkt.icmp_type);
-      color = err ? FAIL_RED : PROTO_COLORS.ICMP;     // error reports ride red
-      beaconColor = 0xffffff;                         // tinted red/blue per frame
+      colorSpec = err ? { type: 'fail' } : { type: 'proto', proto: 'ICMP' }; // errors ride red
+      beaconColor = 0xffffff;                                                // tinted red/blue per frame
     } else if (pkt.dns_qr === 1 && (pkt.dns_rcode === 2 || pkt.dns_rcode === 3)) {
-      color = FAIL_RED;                               // failed-lookup motorcycle
+      colorSpec = { type: 'fail' };                                          // failed-lookup motorcycle
     }
-    if (pkt.retrans) color = FAIL_RED;                // the same truck, twice
+    if (pkt.retrans) colorSpec = { type: 'fail' };                            // the same truck, twice
     let scaleL = 1;
     if (type === 'van') scaleL = Math.min(1 + pkt.size / 1200, 1.8);
     else if (type === 'truck') scaleL = Math.min(0.9 + pkt.size / 2200, 2.2);
 
-    return this.place(type, lane, pkt.dir, { color, beaconColor, scaleL, meta: pkt });
+    return this.place(type, lane, pkt.dir, { colorSpec, beaconColor, scaleL, meta: pkt });
   }
 
   spawnConvoy(agg) {
@@ -234,7 +236,7 @@ export class TrafficController {
     // would make a 30-packet burst look like a 3000-packet flood
     const scaleL = Math.min(0.8 + Math.log10(1 + agg.count) * 0.85, 3.2);
     const rec = this.place('convoy', agg.lane, agg.dir, {
-      color: PROTO_COLORS[dominant] ?? PROTO_COLORS.OTHER, scaleL, meta: agg,
+      colorSpec: { type: 'proto', proto: dominant }, scaleL, meta: agg,
     });
     if (rec) {
       this.aggregatedPkts += agg.count;
@@ -255,7 +257,7 @@ export class TrafficController {
     this.flares.spawn({
       x: side * this.shoulderX,
       z: dirSign * HALF_LEN * (0.12 + 0.76 * hash01(key)), // stable per target
-      color: event.kind === 'refused' ? FAIL_RED : 0xfbbf24,
+      kind: event.kind,                                    // 'halfopen' | 'refused'
       meta: { flowEvent: event.kind, syn, rst: event.rst ?? null },
       key,
     });
@@ -270,12 +272,10 @@ export class TrafficController {
       : `dns:${event.kind === 'dnstimeout' ? ref.dst : ref.src}`; // server
     const dirSign = ref.dir === 'in' ? 1 : -1;
     const side = ref.dir === 'in' ? 1 : -1;
-    const color = event.kind === 'nxdomain' ? FAIL_RED
-      : event.kind === 'servfail' ? (FAIL_RED === 0xef4444 ? 0xf43f5e : FAIL_RED) : 0xfbbf24;
     this.flares.spawn({
       x: side * this.shoulderX,
       z: dirSign * HALF_LEN * (0.12 + 0.76 * hash01(key)),
-      color,
+      kind: event.kind, // 'nxdomain' | 'servfail' | 'dnstimeout'
       meta: { flowEvent: event.kind, dns: true, query: event.query, resp: event.resp, syn: ref },
       key,
     });
@@ -292,7 +292,8 @@ export class TrafficController {
   }
 
   displayColor(rec) {
-    if (!this.highlight) return rec.baseColor;
+    const base = colorForSpec(rec.colorSpec);
+    if (!this.highlight) return base;
     const m = rec.meta;
     const { type, key } = this.highlight;
     let match = false;
@@ -305,7 +306,29 @@ export class TrafficController {
         match = m.src === key || m.dst === key;
       }
     }
-    return match ? rec.baseColor : dimColor(rec.baseColor);
+    return match ? base : dimColor(base);
+  }
+
+  /**
+   * Runtime theme switch: re-resolve every active instance color from the
+   * (already mutated) config.js palette. Concretely:
+   *  - vehicle bodies re-look up their color source; spotlighted cars keep
+   *    their dim state (displayColor re-applies it against the new palette)
+   *  - breakdown stacks re-look up color by failure category; their
+   *    byKey stack, boost scale, refresh flag and TTL are untouched
+   *  - lane utilization strips and road furniture take the new lane/road
+   *    colors
+   * Nothing here resets queues, tails, playback or the live freeze state.
+   */
+  applyTheme() {
+    for (const pool of Object.values(this.pools)) {
+      pool.recolor((rec) => this.displayColor(rec));
+    }
+    this.flares.recolor();
+    for (const g of this.glow) {
+      g.mat.color.set(LANE_REPR[g.lane]);
+      g.mat.needsUpdate = true;
+    }
   }
 
   update(dt, t) {

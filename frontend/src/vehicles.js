@@ -11,7 +11,7 @@
 // a fixed sphere covering the whole highway instead.
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { HALF_LEN, TYPE_SPECS } from './config.js';
+import { HALF_LEN, POLICE_STROBE, TYPE_SPECS, colorForSpec, flareColor } from './config.js';
 
 const WHITE = 0xffffff;       // tintable body parts (instance color multiplies)
 const DARK = 0x14171f;        // wheels, accents — barely affected by tint
@@ -126,8 +126,6 @@ const BUILDERS = {
 
 const _dummy = new THREE.Object3D();
 const _color = new THREE.Color();
-const POLICE_RED = new THREE.Color(0xef4444);
-const POLICE_BLUE = new THREE.Color(0x3b82f6);
 
 // headlight/taillight strips per type: [half-width of light placement]
 const LIGHT_X = {
@@ -213,9 +211,12 @@ export class VehiclePool {
     this.recycled = 0;
   }
 
-  /** opts: {x, speed, dirSign, color, scaleL, len, yBase, meta, beaconColor}
+  /** opts: {x, speed, dirSign, colorSpec, scaleL, len, yBase, meta, beaconColor}
    *  speed is EXACT (lane speed) — same-lane vehicles must never differ,
-   *  which is what makes collisions geometrically impossible. */
+   *  which is what makes collisions geometrically impossible.
+   *  colorSpec is a palette SOURCE ({type:'proto'|'flag'|'fail', ...}); the
+   *  concrete body color is resolved through config.js on spawn and on every
+   *  theme switch, so no rec ever caches a themed hex value. */
   spawn(opts) {
     let idx = this.free.pop();
     if (idx === undefined) {
@@ -236,17 +237,27 @@ export class VehiclePool {
       bobPhase: Math.random() * Math.PI * 2,
       born: -1, // set on first update; drives the spawn scale-in
       gone: false,
-      baseColor: opts.color,
+      colorSpec: opts.colorSpec ?? { type: 'proto', proto: 'OTHER' },
       meta: opts.meta,
     };
     this.active.set(idx, rec);
-    this.mesh.setColorAt(idx, _color.set(opts.color));
+    this.mesh.setColorAt(idx, _color.set(colorForSpec(rec.colorSpec)));
     this.mesh.instanceColor.needsUpdate = true;
     if (this.beacons) {
       this.beacons.setColorAt(idx, _color.set(opts.beaconColor ?? 0xffffff));
       this.beacons.instanceColor.needsUpdate = true;
     }
     return rec;
+  }
+
+  /** Re-resolve every active instance's body color from the active palette.
+   *  `tintFor(rec)` lets TrafficController apply the spotlight (dimmed or
+   *  not); defaults to the plain palette color. */
+  recolor(tintFor = (rec) => colorForSpec(rec.colorSpec)) {
+    for (const rec of this.active.values()) {
+      this.mesh.setColorAt(rec.idx, _color.set(tintFor(rec)));
+    }
+    this.mesh.instanceColor.needsUpdate = true;
   }
 
   release(idx) {
@@ -298,7 +309,7 @@ export class VehiclePool {
       this.beaconMat.opacity = 0.3 + 0.7 * Math.abs(Math.sin(t * 9));
       // police: whole bar alternates red/blue; signal cars: per-instance flag color
       if (this.type === 'police') {
-        this.beaconMat.color.copy(Math.floor(t * 4) % 2 ? POLICE_RED : POLICE_BLUE);
+        this.beaconMat.color.set(Math.floor(t * 4) % 2 ? POLICE_STROBE.red : POLICE_STROBE.blue);
       }
     }
   }
@@ -402,8 +413,14 @@ export class FlarePool {
 
   /** Repeated failures against the same target GROW one flare (a dead
    *  service = one tall stack; a port scan = a strip of stacks) instead of
-   *  sprinkling indistinguishable blinks at random positions. */
-  spawn({ x, z, color, meta, key }) {
+   *  sprinkling indistinguishable blinks at random positions.
+   *
+   *  `kind` is the failure CATEGORY (halfopen / refused / nxdomain /
+   *  servfail / dnstimeout). The body color is derived from it through the
+   *  active palette on every write — recs never cache themed hex values,
+   *  so a theme switch can re-look-up every surviving stack by category. */
+  spawn({ x, z, kind, meta, key }) {
+    const color = flareColor(kind);
     if (key) {
       const existing = this.byKey.get(key);
       if (existing && this.active.has(existing.idx)) {
@@ -414,6 +431,9 @@ export class FlarePool {
         m.syn = meta.syn;
         existing.refresh = true;
         existing.boost = Math.min(1 + Math.log2(m.attempts) * 0.35, 2.4);
+        // A second failure of a DIFFERENT class can join the same stack
+        // (e.g. timeout -> refused); latest failure wins the tint.
+        existing.kind = kind;
         this.mesh.setColorAt(existing.idx, _color.set(color));
         this.mesh.instanceColor.needsUpdate = true;
         return;
@@ -426,10 +446,18 @@ export class FlarePool {
       idx = this.free.pop();
     }
     meta.attempts = meta.attempts ?? 1;
-    const rec = { idx, x, z, yBase: 0, born: -1, boost: 1, refresh: false, key, meta };
+    const rec = { idx, x, z, yBase: 0, born: -1, boost: 1, refresh: false, key, kind, meta };
     this.active.set(idx, rec);
     if (key) this.byKey.set(key, rec);
     this.mesh.setColorAt(idx, _color.set(color));
+    this.mesh.instanceColor.needsUpdate = true;
+  }
+
+  /** Re-derive every visible breakdown's color from its failure category. */
+  recolor() {
+    for (const rec of this.active.values()) {
+      this.mesh.setColorAt(rec.idx, _color.set(flareColor(rec.kind)));
+    }
     this.mesh.instanceColor.needsUpdate = true;
   }
 

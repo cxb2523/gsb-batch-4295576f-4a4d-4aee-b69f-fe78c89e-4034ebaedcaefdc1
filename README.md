@@ -174,8 +174,13 @@ mode and PCAP mode never need privileges.
   (in PCAP mode `Space` is play/pause, as before)
 * **📷 button** saves a PNG of the current view; the bandwidth sparkline is
   stacked by lane color, and TCP HEALTH includes currently-open connections
-* **CB button** (header): colorblind-safe palette (Okabe-Ito based — no
-  red-vs-green anywhere, failures become vermillion); persists in localStorage
+* **CB button** (header): switches the colorblind-safe palette (Okabe-Ito
+  based — no red-vs-green anywhere, failures become vermillion) **at runtime,
+  without a reload**. Every live vehicle, shoulder breakdown, lane glow strip,
+  road edge/paint, the lane-stacked histogram, and the legend re-derive their
+  colors from the same `config.js` palette; spotlight dimming, breakdown stack
+  counts/heights, the live freeze state, and PCAP playback position are all
+  preserved. Persists in localStorage
 * Lane labels are mounted on the gate gantries (plus faint road paint), so
   low camera angles stay readable
 * The look is full night-highway: ACES tone mapping + bloom, headlights/

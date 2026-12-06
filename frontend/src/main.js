@@ -2,7 +2,7 @@
 // sources, and UI, and runs the render loop. Two sources can drive the road:
 //   LIVE  — WebSocket stream of capture (or demo) packets, wall-clock time
 //   PCAP  — uploaded capture replayed through the Playback engine's clock
-import { flowKeyOf } from './config.js';
+import { flowKeyOf, getTheme, setTheme } from './config.js';
 import { createScene } from './scene.js';
 import { buildHighway } from './highway.js';
 import { TrafficController } from './traffic.js';
@@ -17,8 +17,8 @@ import { UI, fmtDur } from './ui.js';
 
 const canvas = document.getElementById('scene-canvas');
 const { renderer, scene, camera, composer, setPreset, setChase, setOrbit, update: updateCamera } = createScene(canvas);
-const laneX = buildHighway(scene);
-const traffic = new TrafficController(scene, laneX);
+const highway = buildHighway(scene);
+const traffic = new TrafficController(scene, highway.laneX);
 const stats = new StatsEngine(60);
 const flows = new FlowTracker(3);
 const dns = new DnsTracker(5);
@@ -154,11 +154,18 @@ const ui = new UI({
   },
   onScreenshot() { shotPending = true; },
   onThemeToggle() {
-    try {
-      const next = localStorage.getItem('ph-theme') === 'colorblind' ? 'night' : 'colorblind';
-      localStorage.setItem('ph-theme', next);
-    } catch { /* private mode */ }
-    location.reload();
+    // Runtime palette switch — no page reload. config.js mutates its palette
+    // objects in place, then every live consumer re-derives its colors:
+    // vehicle bodies (spotlight dim state preserved), breakdown stacks (byKey
+    // count/boost/TTL untouched), lane glow, and road furniture. The UI
+    // regenerates the legend, and nothing touches playback or freeze state.
+    const next = setTheme(getTheme() === 'colorblind' ? 'night' : 'colorblind');
+    traffic.applyTheme();
+    highway.applyTheme();
+    ui.applyTheme();
+    ui.toast(next === 'colorblind'
+      ? 'Colorblind-safe palette on — vehicles, breakdowns, lane glow and legend recolored.'
+      : 'Night palette restored — vehicles, breakdowns, lane glow and legend recolored.', 'success');
   },
   onTalkerClick(ip) {
     traffic.setHighlight({ type: 'host', key: ip });
@@ -222,7 +229,11 @@ function loadTimeline(data) {
 }
 
 // Debug/automation handle (read-only access for testing)
-window.__ph = { scene, camera, traffic, playback, stats, flows, dns, picker: () => picker };
+window.__ph = {
+  scene, camera, traffic, playback, stats, flows, dns, picker: () => picker,
+  theme: () => getTheme(),
+  setTheme: (name) => { setTheme(name); traffic.applyTheme(); highway.applyTheme(); ui.applyTheme(); },
+};
 
 ui.setMode('live');
 (function loadInterfaces(attempt = 0) {

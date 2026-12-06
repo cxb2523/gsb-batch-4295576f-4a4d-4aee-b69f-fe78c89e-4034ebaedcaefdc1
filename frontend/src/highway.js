@@ -5,18 +5,40 @@
 // machine / LAN), z = -HALF_LEN is "INTERNET" (the WAN). Inbound vehicles
 // drive toward +Z on the +X side; outbound drive toward -Z on the -X side.
 import * as THREE from 'three';
-import { HALF_LEN, HIGHWAY, LANES, laneOffset } from './config.js';
+import { HALF_LEN, HIGHWAY, LANES, ROAD_COLORS, laneOffset } from './config.js';
 
-function dashTexture() {
-  const c = document.createElement('canvas');
-  c.width = 16; c.height = 128;
-  const g = c.getContext('2d');
-  g.fillStyle = '#aab4cc';
-  g.fillRect(5, 8, 6, 48);
+function dashTexture(color) {
+  const c = makeDashCanvas(color);
   const tex = new THREE.CanvasTexture(c);
   tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
   tex.repeat.set(1, HIGHWAY.length / 14);
   return tex;
+}
+
+function makeDashCanvas(color, existing) {
+  const c = existing ?? document.createElement('canvas');
+  c.width = 16; c.height = 128;
+  const g = c.getContext('2d');
+  g.clearRect(0, 0, 16, 128);
+  g.fillStyle = color;
+  g.fillRect(5, 8, 6, 48);
+  return c;
+}
+
+/** Repaint the dashed-lane canvas in place and flag the texture for upload. */
+function paintDashTexture(tex, color) {
+  makeDashCanvas(color, tex.image);
+  tex.needsUpdate = true;
+}
+
+function paintRoadCanvas(c, key, color) {
+  const g = c.getContext('2d');
+  g.clearRect(0, 0, c.width, c.height);
+  g.font = 'bold 44px ui-monospace, monospace';
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.fillStyle = color;
+  g.fillText(key, 96, 42);
 }
 
 function textSprite(text, color = '#cbd5e1', scale = 1) {
@@ -43,10 +65,15 @@ export function buildHighway(scene) {
   const sideW = nLanes * HIGHWAY.laneWidth;
   const totalW = HIGHWAY.medianWidth + 2 * (sideW + HIGHWAY.shoulder);
 
+  // Every themed road material is registered here so applyTheme() can strip
+  // their colors without rebuilding textures or geometry.
+  const themed = [];
+  const themeMat = (mat, pick, refresh) => { themed.push({ mat, pick, refresh }); return mat; };
+
   // Asphalt slab
   const road = new THREE.Mesh(
     new THREE.BoxGeometry(totalW, 1, HIGHWAY.length),
-    new THREE.MeshStandardMaterial({ color: 0x111a2b, roughness: 0.92 })
+    themeMat(new THREE.MeshStandardMaterial({ roughness: 0.92 }), (c) => c.asphalt)
   );
   road.position.y = -0.5;
   group.add(road);
@@ -54,13 +81,13 @@ export function buildHighway(scene) {
   // Median strip with glowing center line
   const median = new THREE.Mesh(
     new THREE.BoxGeometry(HIGHWAY.medianWidth, 1.3, HIGHWAY.length),
-    new THREE.MeshStandardMaterial({ color: 0x0a1020, roughness: 1 })
+    themeMat(new THREE.MeshStandardMaterial({ roughness: 1 }), (c) => c.median)
   );
   median.position.y = -0.35;
   group.add(median);
   const centerLine = new THREE.Mesh(
     new THREE.PlaneGeometry(0.8, HIGHWAY.length),
-    new THREE.MeshBasicMaterial({ color: 0x312e81 })
+    themeMat(new THREE.MeshBasicMaterial(), (c) => c.centerLine)
   );
   centerLine.rotation.x = -Math.PI / 2;
   centerLine.position.y = 0.31;
@@ -69,9 +96,17 @@ export function buildHighway(scene) {
   // Dashed separators + glowing outer edges, mirrored per side. Each protocol
   // lane also gets a fainter center divider splitting it into two sub-lanes
   // (cruise + passing).
-  const dashes = dashTexture();
-  const dashMat = new THREE.MeshBasicMaterial({ map: dashes, transparent: true, opacity: 0.55, depthWrite: false });
-  const subDashMat = new THREE.MeshBasicMaterial({ map: dashes, transparent: true, opacity: 0.16, depthWrite: false });
+  const dashes = dashTexture(ROAD_COLORS.dash);
+  const dashMat = themeMat(
+    new THREE.MeshBasicMaterial({ map: dashes, transparent: true, opacity: 0.55, depthWrite: false }),
+    null,
+    (mt) => paintDashTexture(mt.map, ROAD_COLORS.dash),
+  );
+  const subDashMat = themeMat(
+    new THREE.MeshBasicMaterial({ map: dashes, transparent: true, opacity: 0.16, depthWrite: false }),
+    null,
+    (mt) => paintDashTexture(mt.map, ROAD_COLORS.dash),
+  );
   for (const side of [1, -1]) {
     for (let i = 1; i < nLanes; i++) {
       const x = side * (HIGHWAY.medianWidth / 2 + i * HIGHWAY.laneWidth);
@@ -86,11 +121,11 @@ export function buildHighway(scene) {
       m.position.set(side * laneOffset(i), 0.02, 0);
       group.add(m);
     }
-    // outer edge glow: cyan = inbound side (+X), fuchsia = outbound (-X)
+    // outer edge glow: inbound vs outbound sides get distinct palette colors
     const edgeX = side * (HIGHWAY.medianWidth / 2 + sideW + 0.6);
     const edge = new THREE.Mesh(
       new THREE.PlaneGeometry(0.9, HIGHWAY.length),
-      new THREE.MeshBasicMaterial({ color: side > 0 ? 0x0e7490 : 0x86198f })
+      themeMat(new THREE.MeshBasicMaterial(), (c) => side > 0 ? c.edgeIn : c.edgeOut),
     );
     edge.rotation.x = -Math.PI / 2;
     edge.position.set(edgeX, 0.02, 0);
@@ -98,7 +133,7 @@ export function buildHighway(scene) {
     // inner edge line at median
     const inner = new THREE.Mesh(
       new THREE.PlaneGeometry(0.35, HIGHWAY.length),
-      new THREE.MeshBasicMaterial({ color: 0x475569 })
+      themeMat(new THREE.MeshBasicMaterial(), (c) => c.innerEdge),
     );
     inner.rotation.x = -Math.PI / 2;
     inner.position.set(side * (HIGHWAY.medianWidth / 2 + 0.3), 0.02, 0);
@@ -147,15 +182,14 @@ export function buildHighway(scene) {
     if (!paintCache[key]) {
       const c = document.createElement('canvas');
       c.width = 192; c.height = 80;
-      const g = c.getContext('2d');
-      g.font = 'bold 44px ui-monospace, monospace';
-      g.textAlign = 'center';
-      g.textBaseline = 'middle';
-      g.fillStyle = '#cbd5e1';
-      g.fillText(key, 96, 42);
+      paintRoadCanvas(c, key, ROAD_COLORS.paint);
       const tex = new THREE.CanvasTexture(c);
-      paintCache[key] = new THREE.MeshBasicMaterial({
+      paintCache[key] = themeMat(new THREE.MeshBasicMaterial({
         map: tex, transparent: true, opacity: 0.26, depthWrite: false,
+      }), null, (mt) => {
+        // paint tint lives in the texture; repaint it from config on switch
+        paintRoadCanvas(mt.map.image, key, ROAD_COLORS.paint);
+        mt.map.needsUpdate = true;
       });
     }
     return paintCache[key];
@@ -258,7 +292,19 @@ export function buildHighway(scene) {
   LANES.forEach((lane, i) => {
     laneX[lane.key] = { in: laneOffset(i), out: -laneOffset(i) };
   });
-  return laneX;
+
+  /** Repaint all themed road furniture from the active config palette. */
+  function applyTheme() {
+    for (const t of themed) {
+      if (t.tex) continue;
+      if (t.refresh) { t.refresh(t.mat); continue; }
+      t.mat.color.set(t.pick(ROAD_COLORS));
+      t.mat.needsUpdate = true;
+    }
+  }
+
+  applyTheme(); // initial paint: materials are created colorless by design
+  return { laneX, applyTheme };
 }
 
 function mulberry32(seed) {
