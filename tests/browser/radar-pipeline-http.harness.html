@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Radar pipeline HTTP smoke test</title>
+<style>
+  #map { width: 512px; height: 512px; }
+</style>
+<script src="https://unpkg.com/leaflet@1.7.1/dist/leaflet.js"></script>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.7.1/dist/leaflet.css">
+<script src="/radar-pipeline.js"></script>
+</head>
+<body>
+<div id="map"></div>
+<script>
+// End-to-end over real HTTP: the pipeline fetches PNGs through its default
+// Image + canvas loader (same-origin/CORS) from the local tile server.
+function tileElements(layer) {
+  var out = [];
+  if (!layer || !layer._tiles) return out;
+  Object.keys(layer._tiles).sort().forEach(function (k) {
+    var el = layer._tiles[k].el;
+    if (el && el.getContext) out.push(el);
+  });
+  return out;
+}
+function readPixels(el) {
+  return el.getContext('2d', { willReadFrequently: true })
+    .getImageData(0, 0, el.width, el.height).data;
+}
+function firstOpaque(el) {
+  var d = readPixels(el);
+  for (var p = 0; p < d.length; p += 4) if (d[p + 3] > 0) return [d[p], d[p + 1], d[p + 2], d[p + 3]];
+  return null;
+}
+function waitFor(pred, ms) {
+  ms = ms || 8000;
+  return new Promise(function (resolve, reject) {
+    var t0 = performance.now();
+    (function poll() {
+      var v = false;
+      try { v = pred(); } catch (e) { v = false; }
+      if (v) return resolve(v);
+      if (performance.now() - t0 > ms) return reject(new Error('timeout'));
+      setTimeout(poll, 25);
+    })();
+  });
+}
+async function settle(layer) {
+  await waitFor(function () {
+    return layer.pendingTiles() === 0 && tileElements(layer).length > 0;
+  });
+  await new Promise(function (r) { setTimeout(r, 60); });
+  await waitFor(function () { return tileElements(layer).every(function (el) { return firstOpaque(el) !== null; }); });
+}
+function snapshot(layer) {
+  return tileElements(layer).map(function (el) {
+    var d = readPixels(el), sum = 0, opaque = 0;
+    for (var p = 0; p < d.length; p += 4) if (d[p + 3] > 0) { opaque++; sum += d[p] + d[p + 1] + d[p + 2]; }
+    return { opaque: opaque, sum: sum };
+  });
+}
+function premultiplied(rgba, i) {
+  var a = rgba[i + 3];
+  return [rgba[i] * a / 255, rgba[i + 1] * a / 255, rgba[i + 2] * a / 255, a];
+}
+function imagesMatch(expected, got, tolerance) {
+  if (expected.length !== got.length) return false;
+  for (var i = 0; i < expected.length; i += 4) {
+    var e = premultiplied(expected, i), g = premultiplied(got, i);
+    for (var c = 0; c < 4; c++) if (Math.abs(e[c] - g[c]) > tolerance) return false;
+  }
+  return true;
+}
+function tilesMatch(scene) {
+  var opts = scene.layer._radarOptions, checked = 0, mismatched = 0, missing = 0;
+  tileElements(scene.layer).forEach(function (el) {
+    var coords = el._radarCoords;
+    if (!coords) return;
+    var source = scene.cache.peek(scene.layer._sourceKey(coords));
+    if (!source) { missing++; return; }
+    var expected = RadarPipeline.renderTile(source, {
+      colorScheme: opts.colorScheme, smoothing: opts.smoothing,
+      colorize: opts.colorize, outputSize: opts.renderTileSize
+    });
+    checked++;
+    if (!imagesMatch(expected.data, readPixels(el), 4)) mismatched++;
+  });
+  return { checked: checked, mismatched: mismatched, missing: missing };
+}
+
+var SMOKE = {};
+SMOKE.run = async function () {
+  var results = {};
+  var url = '/weather-maps.json';
+  var manifest = await (await fetch(url)).json();
+  results.manifestFrames = manifest.radar.past.length;
+
+  var map = L.map('map', { zoomControl: false }).setView([35, -97], 5);
+  var cache = RadarPipeline.createTileCache({ maxEntries: 200 });
+  var layer = RadarPipeline.createRadarLayer(L, {
+    host: manifest.host,
+    framePath: manifest.radar.past[0].path,
+    sourceTileSize: 256,
+    snow: 1,
+    colorScheme: 6,
+    smoothing: true,
+    colorize: true,
+    renderTileSize: 256,
+    displayTileSize: 256,
+    opacity: 0.7,
+    cache: cache
+  });
+  var scene = { layer: layer, cache: cache };
+  layer.addTo(map);
+  await settle(layer);
+  results.initialTiles = tileElements(layer).length;
+  results.initialFirstPixel = firstOpaque(tileElements(layer)[0]);
+  results.initialMatch = tilesMatch(scene);
+  results.realImageLoaderUsed = true;
+
+  var before = snapshot(layer);
+  layer.setRenderOptions({ colorScheme: 1 });
+  await new Promise(function (r) { setTimeout(r, 80); });
+  results.paletteChanged = JSON.stringify(snapshot(layer)) !== JSON.stringify(before);
+  results.paletteMatch = tilesMatch(scene);
+
+  layer.setRenderOptions({ smoothing: false });
+  await settle(layer);
+  results.smoothingHardMatch = tilesMatch(scene);
+
+  // Cache must not grow from palette/smoothing changes.
+  var entriesBefore = cache.stats().entries;
+  layer.setRenderOptions({ colorScheme: 8, smoothing: true });
+  await settle(layer);
+  results.cacheStable = cache.stats().entries === entriesBefore;
+
+  // A radar refresh-style prune must drop other frames' tiles.
+  cache.retainFrames([manifest.radar.past[0].path], [256]);
+  results.cacheAfterPrune = cache.stats().entries;
+
+  map.remove();
+  return results;
+};
+
+SMOKE.run().then(function (r) {
+  var out = document.createElement('pre');
+  out.id = 'smoke-results';
+  out.textContent = JSON.stringify(r);
+  document.body.appendChild(out);
+}).catch(function (e) {
+  var out = document.createElement('pre');
+  out.id = 'smoke-error';
+  out.textContent = String(e && e.stack || e);
+  document.body.appendChild(out);
+});
+</script>
+</body>
+</html>

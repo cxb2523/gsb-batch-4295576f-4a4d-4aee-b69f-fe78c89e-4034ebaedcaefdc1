@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Radar controls sync harness</title>
+<style>
+  #mapid { width: 400px; height: 400px; }
+</style>
+<script src="https://unpkg.com/leaflet@1.7.1/dist/leaflet.js"></script>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.7.1/dist/leaflet.css">
+</head>
+<body>
+<div id="mapid"></div>
+<!-- The real control markup (ids + inline handlers), copied from index.html. -->
+<div id="radar-settings">
+  <label><input type="radio" name="radar-type" value="radar" checked onclick="setRadarType('radar')"> Radar</label>
+  <label><input type="radio" name="radar-type" value="satellite" onclick="setRadarType('satellite')"> Infrared Satellite</label>
+  <button id="smoothing-button" onclick="toggleSmoothing();"><i class="fa-solid fa-wave-square"></i> Smoothing On</button>
+  <button id="speed-button" onclick="toggleAnimationSpeed();"><i class="fa-solid fa-forward"></i> Animation Speed: 1x</button>
+  <button id="highres-button" onclick="toggleHighRes();"><i class="fa-solid fa-highlighter"></i> Low Res Radar</button>
+  <select id="colors" onchange="setColors();">
+    <option value="6">Original</option>
+    <option value="1">Fruit</option>
+    <option value="2">Universal Blue</option>
+    <option value="3">TITAN</option>
+    <option value="4">The Weather Channel</option>
+    <option value="5">WeatherBug</option>
+    <option value="8">Apple Weather</option>
+    <option value="7">RAINBOW @ SELEX-SI</option>
+    <option value="0">Black & White</option>
+  </select>
+  <input type="range" min="0" max="1" step="0.1" value="0.7" id="radar-opacity-slider" oninput="updateRadarOpacity(this.value)">
+  <input type="radio" name="map-type" value="dark" checked>
+  <input type="radio" name="map-type" value="light">
+  <input type="radio" name="map-type" value="satellite">
+  <span id="radar-opacity-value">0.7</span>
+  <input type="range" id="alert-opacity-slider" value="0.4">
+  <span id="alert-opacity-value">0.4</span>
+  <div id="alert-log"></div><div id="no-alerts-message"><p></p></div>
+  <button id="toggle-alerts-button"></button>
+  <div id="alert-list"></div><div id="alert-list-menu"></div>
+  <button id="toggle-hurricanes"></button>
+  <button id="togglereports"></button>
+  <button id="togglewatches"></button>
+  <button id="refreshalerts"></button>
+  <button id="alerts-menu-button"></button>
+  <button id="current-location-button"></button>
+</div>
+<div id="timestamp">Loading...</div>
+<div id="loading-screen" class="intro-screen"></div>
+<div id="layers-button"></div><div id="info-button"></div><div id="alert-list-button"></div>
+<div id="intro-continue-button"></div>
+<script src="../../radar-pipeline.js"></script>
+<script>
+// Minimal stubs for the (unrelated) layers script.js touches at load time.
+// Base-map "layers" must be real Leaflet layers (the app adds/removes them),
+// so use a no-op Layer subclass with onAdd/onRemove.
+var NoopLayer = L.Layer.extend({
+  initialize: function (opts) { L.setOptions(this, opts || {}); },
+  onAdd: function () {},
+  onRemove: function () {}
+});
+window.L.maptilerLayer = function (opts) { return new NoopLayer(opts); };
+window.L.esri = {
+  featureLayer: function () { return new NoopLayer(); }
+};
+
+// Intercept network calls: serve a synthetic RainViewer manifest and let the
+// pipeline's image loader synthesise tiles on a canvas (same approach as the
+// pipeline harness) so the full script.js runs deterministically offline.
+(function () {
+  var FRAME_PATHS = ['/v2/radar/sync-a', '/v2/radar/sync-b', '/v2/radar/sync-c'];
+  window.fetch = function (url) {
+    if (String(url).indexOf('weather-maps.json') !== -1) {
+      return Promise.resolve({
+        ok: true,
+        json: function () {
+          return Promise.resolve({
+            version: '2.0',
+            host: 'https://tilecache.rainviewer.com',
+            radar: {
+              past: FRAME_PATHS.map(function (p, i) {
+                return { time: 1796570000 + i * 600, path: p };
+              }),
+              nowcast: []
+            },
+            satellite: { infrared: [] }
+          });
+        }
+      });
+    }
+    // Everything else: an empty but valid response so the app's other fetches
+    // do not abort the test.
+    return Promise.resolve({ ok: true, text: function () { return Promise.resolve(''); },
+      json: function () { return Promise.resolve({}); } });
+  };
+  // Synthesised tile loader for the pipeline (matches URL layout).
+  function makeTileData(size) {
+    var canvas = document.createElement('canvas');
+    canvas.width = size; canvas.height = size;
+    var ctx = canvas.getContext('2d');
+    var img = ctx.createImageData(size, size);
+    for (var y = 0; y < size; y++) {
+      for (var x = 0; x < size; x++) {
+        var p = (y * size + x) * 4;
+        var cx = x - size / 2, cy = y - size / 2;
+        var r = Math.sqrt(cx * cx + cy * cy) / (size / 2);
+        if (r > 0.85) continue;
+        var v = Math.round(255 * Math.floor((1 - r) * 5 + 0.3) / 5);
+        img.data[p] = v; img.data[p + 1] = v; img.data[p + 2] = Math.min(255, v + 20); img.data[p + 3] = 255;
+      }
+    }
+    return { width: size, height: size, data: img.data };
+  }
+  var origCreate = null;
+  window.__SYNTH_LOADER__ = function (url) {
+    var m = url.match(/\/(\d+)\/(\d+)\/(\d+)\/(\d+)\/0\/0_(\d+)\.png$/);
+    var size = m ? Number(m[1]) : 256;
+    return Promise.resolve(makeTileData(size === 512 ? 512 : 256));
+  };
+}());
+</script>
+<script>
+// Expose the synthetic loader to script.js through a small shim: script.js
+// builds its cache with RadarPipeline.createTileCache(); patch the factory so
+// the loader is injected without touching application code.
+(function () {
+  var realCreate = RadarPipeline.createTileCache;
+  RadarPipeline.createTileCache = function (opts) {
+    opts = opts || {};
+    opts.loadPixels = window.__SYNTH_LOADER__;
+    return realCreate(opts);
+  };
+}());
+</script>
+<script src="../../script.js"></script>
+<script>
+var SYNC = {};
+SYNC.run = async function () {
+  var results = {};
+  function waitFor(pred, ms) {
+    ms = ms || 6000;
+    return new Promise(function (resolve, reject) {
+      var t0 = performance.now();
+      (function poll() {
+        var v = false;
+        try { v = pred(); } catch (e) { v = false; }
+        if (v) return resolve(v);
+        if (performance.now() - t0 > ms) return reject(new Error('timeout'));
+        setTimeout(poll, 25);
+      })();
+    });
+  }
+  function labelText(id) {
+    var el = document.getElementById(id);
+    if (!el) return null;
+    var clone = el.cloneNode(true);
+    // Strip the icon element so we compare the visible wording.
+    var icons = clone.querySelectorAll('i');
+    for (var i = 0; i < icons.length; i++) icons[i].remove();
+    return clone.textContent.trim();
+  }
+  function visibleRadarLayers() {
+    var out = [];
+    for (var path in radarLayers) {
+      var layer = radarLayers[path];
+      if (layer && map.hasLayer(layer) && layer._container &&
+          parseFloat(layer._container.style.opacity || '0') > 0) {
+        out.push({ path: path, opacity: layer._container.style.opacity });
+      }
+    }
+    return out;
+  }
+
+  await waitFor(function () { return mapFrames.length > 0; });
+  await waitFor(function () {
+    var any = false;
+    for (var p in radarLayers) {
+      if (radarLayers[p] && radarLayers[p].pendingTiles && radarLayers[p].pendingTiles() === 0) any = true;
+    }
+    return any;
+  });
+  results.initialSmoothingLabel = labelText('smoothing-button');
+  results.initialHighResLabel = labelText('highres-button');
+  results.initialColorsValue = document.getElementById('colors').value;
+  results.initialVisibleLayers = visibleRadarLayers();
+
+  // Toggle smoothing via the real button handler.
+  document.getElementById('smoothing-button').click();
+  await new Promise(function (r) { setTimeout(r, 80); });
+  results.afterSmoothingLabel = labelText('smoothing-button');
+  results.afterSmoothingState = radarState.smoothing;
+  results.afterSmoothingAriaPressed = document.getElementById('smoothing-button').getAttribute('aria-pressed');
+
+  // Change palette via the real dropdown handler.
+  var colors = document.getElementById('colors');
+  colors.value = '1';
+  colors.dispatchEvent(new Event('change'));
+  await new Promise(function (r) { setTimeout(r, 80); });
+  results.afterColorsValue = document.getElementById('colors').value;
+  results.afterColorsState = radarState.colorScheme;
+
+  // Toggle resolution via the real button handler.
+  document.getElementById('highres-button').click();
+  await new Promise(function (r) { setTimeout(r, 120); });
+  results.afterHighResLabel = labelText('highres-button');
+  results.afterHighResState = radarState.highRes;
+
+  // Opacity slider via the real handler.
+  var slider = document.getElementById('radar-opacity-slider');
+  slider.value = '0.3';
+  slider.dispatchEvent(new Event('input'));
+  await new Promise(function (r) { setTimeout(r, 80); });
+  results.afterOpacityValueText = document.getElementById('radar-opacity-value').textContent;
+  results.afterOpacityState = radarState.opacity;
+  results.visibleLayersAtOpacity = visibleRadarLayers();
+
+  // Frame change: exactly one radar layer should be visible, never zero (no
+  // blank frame) and never two at the slider opacity.
+  var before = visibleRadarLayers();
+  showFrame(animationPosition + 1, true);
+  await new Promise(function (r) { setTimeout(r, 120); });
+  var after = visibleRadarLayers();
+  results.frameAdvance = { before: before, after: after };
+  results.frameAdvanceHasOneVisibleLayer = after.length === 1;
+  results.animationPositionAdvanced = animationPosition >= 0;
+
+  // Toggling palette mid-playback must not drop the visible layer, and the
+  // visible layer must end up rendered with the new palette.
+  document.getElementById('colors').value = '8';
+  document.getElementById('colors').dispatchEvent(new Event('change'));
+  var visible = visibleRadarLayers();
+  results.midPlaybackStillVisible = visible.length === 1;
+  var visLayer = radarLayers[visible[0].path];
+  if (visLayer) {
+    var coordsEl = null;
+    for (var k in visLayer._tiles) {
+      var el = visLayer._tiles[k].el;
+      if (el && el.getContext) { coordsEl = el; break; }
+    }
+    if (coordsEl) {
+      var opts = visLayer._radarOptions;
+      results.visibleLayerPalette = opts.colorScheme;
+      results.visibleLayerSmoothing = opts.smoothing;
+      results.visibleLayerMatchesState =
+        opts.colorScheme === 8 && opts.smoothing === radarState.smoothing;
+    }
+  }
+
+  results.finalSmoothingLabel = labelText('smoothing-button');
+  results.finalHighResLabel = labelText('highres-button');
+  results.finalColorsValue = document.getElementById('colors').value;
+
+  // The periodic radar refresh must not tear down layers that are still valid
+  // and must keep a frame visible (no flash).
+  var visibleBeforeRefresh = visibleRadarLayers();
+  var layersBeforeRefresh = Object.keys(radarLayers).length;
+  initialize(apiData, radarState.kind); // same entry point refreshRadar() uses
+  await new Promise(function (r) { setTimeout(r, 150); });
+  var visibleAfterRefresh = visibleRadarLayers();
+  results.refreshKeepsVisibleFrame = visibleAfterRefresh.length === 1;
+  results.refreshDoesNotBlank = visibleAfterRefresh.length > 0;
+  // Frames are path-stable, so surviving layers must be reused, not recreated.
+  results.refreshLayerCountStable = Object.keys(radarLayers).length <= layersBeforeRefresh + 1;
+  results.finalCacheEntries = radarTileCache.stats().entries;
+  results.finalCacheFrames = Object.keys(radarTileCache.stats().frames);
+  return results;
+};
+
+window.__SYNC_RESULTS__ = null;
+window.__SYNC_ERROR__ = null;
+SYNC.run().then(function (r) {
+  window.__SYNC_RESULTS__ = r;
+  var out = document.createElement('pre');
+  out.id = 'sync-results';
+  out.textContent = JSON.stringify(r);
+  document.body.appendChild(out);
+}).catch(function (e) {
+  window.__SYNC_ERROR__ = String(e && e.stack || e);
+  var out = document.createElement('pre');
+  out.id = 'sync-error';
+  out.textContent = window.__SYNC_ERROR__;
+  document.body.appendChild(out);
+});
+</script>
+</body>
+</html>

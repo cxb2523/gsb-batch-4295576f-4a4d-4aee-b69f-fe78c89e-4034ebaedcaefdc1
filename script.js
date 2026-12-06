@@ -117,6 +117,8 @@ if (map.attributionControl) {
         var lastPastFramePosition = -1;
         var radarLayers = [];
         var polygons = [];
+        var radarCurrentPath = null; // path of the frame currently visible
+        var radarVisiblePath = null; // path of the frame actually at opacity
 
 const reportMarkers = {};
 
@@ -137,15 +139,239 @@ const reportMarkers = {};
         
         var animationPosition = 0;
         var animationTimer = false;
-        
-        var loadingTilesCount = 0;
-        var loadedTilesCount = 0;
 
         var radarON = true;
         var satelliteON = false;
         var alertON = true;
         var watchesON = true;
         var allalerts = [];
+
+        // ------------------------------------------------------------------
+        // Radar tile pipeline state
+        // ------------------------------------------------------------------
+        // Single source of truth for the four radar switches.  Every reader
+        // (tile rendering, buttons, persisted settings) goes through
+        // radarState / radarPipelineOptions so the map layer and the button
+        // text can never disagree.
+        var radarState = {
+            colorScheme: 6,       // dropdown value
+            smoothing: true,      // smoothing button
+            highRes: false,       // false = 256 source tiles, true = 512
+            opacity: 0.7,         // layer opacity slider
+            kind: 'radar'         // 'radar' | 'satellite'
+        };
+        radarState.colorScheme = optionColorScheme;
+        radarState.smoothing = optionSmoothData != 0;
+        radarState.highRes = optionTileSize == 512;
+        radarState.opacity = radarOpacity;
+        radarState.kind = optionKind;
+
+        var radarTileCache = RadarPipeline.createTileCache({
+            maxEntries: 600,
+            maxBytes: 64 * 1024 * 1024
+        });
+
+        // Options shared by every frame layer (source fetch + render state).
+        function radarPipelineOptions() {
+            return {
+                host: apiData.host,
+                colorScheme: radarState.kind === 'satellite' ? 0 : Number(radarState.colorScheme),
+                smoothing: radarState.smoothing,
+                colorize: radarState.kind !== 'satellite',
+                sourceTileSize: radarState.highRes ? 512 : 256,
+                snow: optionSnowColors,
+                renderTileSize: 256,
+                displayTileSize: 256,
+                blurPasses: 1
+            };
+        }
+
+        /**
+         * Push the single radar state onto every live frame layer.  The frame
+         * at `animationPosition` is the requested visible layer; it is only
+         * raised above opacity 0 once it actually has tiles, otherwise the
+         * previously visible frame stays on screen until the new one is ready
+         * (no blank frame during playback or scrubbing).  Every layer is kept
+         * state-synced, so whichever frame is surfaced can never show an old
+         * palette/smoothing.
+         */
+        function applyRadarStateToLayers() {
+            var requestedPath = mapFrames[animationPosition] ? mapFrames[animationPosition].path : radarCurrentPath;
+            function show(path) {
+                for (var p in radarLayers) {
+                    var layer = radarLayers[p];
+                    if (!layer) continue;
+                    layer.setRadarOpacity(p === path ? radarState.opacity : 0);
+                }
+                radarVisiblePath = path;
+            }
+            function isReady(layer) {
+                if (!layer) return false;
+                if (typeof layer.pendingTiles === 'function') return layer.pendingTiles() === 0;
+                return true;
+            }
+
+            var requestedLayer = radarLayers[requestedPath];
+            var previousLayer = radarLayers[radarVisiblePath];
+
+            // Every live layer re-renders for the current palette/smoothing
+            // before anything becomes visible.
+            for (var path in radarLayers) {
+                var layer = radarLayers[path];
+                if (!layer) continue;
+                var opts = radarPipelineOptions();
+                opts.framePath = path;
+                layer.setRenderOptions(opts);
+            }
+
+            if (!requestedLayer || isReady(requestedLayer) || !previousLayer) {
+                show(requestedPath);
+                return;
+            }
+
+            // The requested frame is still fetching tiles: keep whatever is
+            // currently visible (never blank) and hand over once ready.
+            show(radarVisiblePath);
+            if (requestedLayer._radarHandoffScheduled) return;
+            requestedLayer._radarHandoffScheduled = true;
+            var handoff = function () {
+                requestedLayer.off('load', handoff);
+                requestedLayer.off('radarready', handoff);
+                requestedLayer._radarHandoffScheduled = false;
+                // Only take over if this frame is still the requested one.
+                if (!mapFrames[animationPosition] || mapFrames[animationPosition].path !== requestedPath) return;
+                if (!isReady(requestedLayer)) {
+                    // A state change re-rendered the frame while it was in
+                    // flight; re-arm rather than leaving the old frame pinned.
+                    applyRadarStateToLayers();
+                    return;
+                }
+                for (var p in radarLayers) {
+                    var l = radarLayers[p];
+                    if (!l) continue;
+                    l.setRadarOpacity(p === requestedPath ? radarState.opacity : 0);
+                }
+                radarVisiblePath = requestedPath;
+            };
+            requestedLayer.on('load', handoff);
+            requestedLayer.on('radarready', handoff);
+        }
+
+        // Keep button text / dropdown / slider and the persisted settings in
+        // lock-step with the pipeline state.  This is the only place that
+        // writes those labels.
+        function syncRadarControls() {
+            optionColorScheme = Number(radarState.colorScheme);
+            optionSmoothData = radarState.smoothing ? 1 : 0;
+            optionTileSize = radarState.highRes ? 512 : 256;
+            radarOpacity = radarState.opacity;
+            optionKind = radarState.kind;
+
+            var smoothingButton = document.getElementById('smoothing-button');
+            if (smoothingButton) {
+                smoothingButton.innerHTML = radarState.smoothing
+                    ? '<i class="fa-solid fa-wave-square"></i> Smoothing On'
+                    : '<i class="fa-solid fa-wave-square"></i> Smoothing Off';
+                smoothingButton.classList.toggle('toggle-off', !radarState.smoothing);
+                smoothingButton.setAttribute('aria-pressed', radarState.smoothing ? 'true' : 'false');
+            }
+            var highResButton = document.getElementById('highres-button');
+            if (highResButton) {
+                highResButton.innerHTML = radarState.highRes
+                    ? '<i class="fa-solid fa-highlighter"></i> High Res Radar'
+                    : '<i class="fa-solid fa-highlighter"></i> Low Res Radar';
+                highResButton.classList.toggle('toggle-off', !radarState.highRes);
+                highResButton.setAttribute('aria-pressed', radarState.highRes ? 'true' : 'false');
+            }
+            var colors = document.getElementById('colors');
+            if (colors) colors.value = String(radarState.colorScheme);
+            var opacitySlider = document.getElementById('radar-opacity-slider');
+            if (opacitySlider) opacitySlider.value = radarState.opacity;
+            var opacityValue = document.getElementById('radar-opacity-value');
+            if (opacityValue) opacityValue.textContent = radarState.opacity;
+            var radarRadio = document.querySelector('input[name="radar-type"][value="' + radarState.kind + '"]');
+            if (radarRadio) radarRadio.checked = true;
+        }
+
+        /**
+         * The single entry point for every radar switch (button, dropdown,
+         * slider, radio).  Applies the change to all live frame layers in
+         * place (loaded tiles re-colour immediately; in-flight tiles use the
+         * newest state when they land), keeps the timeline position, then
+         * repaints the controls from the same state.
+         */
+        function setRadarPipelineState(patch, options) {
+            options = options || {};
+            var previousHighRes = radarState.highRes;
+            var previousKind = radarState.kind;
+            if (patch.colorScheme !== undefined) radarState.colorScheme = Number(patch.colorScheme);
+            if (patch.smoothing !== undefined) radarState.smoothing = !!patch.smoothing;
+            if (patch.highRes !== undefined) radarState.highRes = !!patch.highRes;
+            if (patch.opacity !== undefined) radarState.opacity = parseFloat(patch.opacity);
+            if (patch.kind !== undefined) radarState.kind = patch.kind;
+
+            // A radar/satellite switch changes which frames are valid: do a
+            // full rebuild from the cached API payload.  Pure render switches
+            // never rebuild the grid.
+            if (patch.kind !== undefined && radarState.kind !== previousKind) {
+                syncRadarControls();
+                saveSettings();
+                initialize(apiData, radarState.kind);
+                return radarState;
+            }
+
+            syncRadarControls();
+
+            // Resolution switch: source level changed.  Trigger a per-tile
+            // source reload; existing canvases keep their pixels until the
+            // replacement arrives, then swap atomically (no blank frame).
+            if (radarState.highRes !== previousHighRes) {
+                var frames = mapFrames.map(function (f) { return f.path; });
+                radarTileCache.retainFrames(frames, [radarState.highRes ? 512 : 256]);
+            }
+
+            applyRadarStateToLayers();
+            saveSettings();
+            return radarState;
+        }
+
+        function setColors(value) {
+            return setRadarPipelineState({
+                colorScheme: value !== undefined
+                    ? value
+                    : (function () {
+                        var e = document.getElementById('colors');
+                        return e.options[e.selectedIndex].value;
+                    }())
+            });
+        }
+
+        function toggleSmoothing() {
+            return setRadarPipelineState({ smoothing: !radarState.smoothing });
+        }
+
+        function toggleHighRes() {
+            return setRadarPipelineState({ highRes: !radarState.highRes });
+        }
+
+        function setRadarType(kind) {
+            if (kind === 'future') {
+                doFuture = true;
+                return setRadarPipelineState({});
+            }
+            if (kind === 'past') {
+                doFuture = false;
+                return setRadarPipelineState({});
+            }
+            if (kind === 'radar' || kind === 'satellite') {
+                return setRadarPipelineState({ kind: kind });
+            }
+            return radarState;
+        }
+
+        function setRadarOpacity(value) {
+            return setRadarPipelineState({ opacity: value });
+        }
         
         var displayTorReports = true;
         var displayWndReports = true;
@@ -219,6 +445,14 @@ function loadSettings() {
         reportsON = settings.reportsON;
         hurricanesON = settings.hurricanesON !== undefined ? settings.hurricanesON : true; // Default to true if not set
 
+        // Hydrate the single radar pipeline state from persisted settings, then
+        // let syncRadarControls write every control from that one state.
+        if (Number.isFinite(Number(settings.optionColorScheme))) radarState.colorScheme = Number(settings.optionColorScheme);
+        if (settings.optionSmoothData !== undefined) radarState.smoothing = Number(settings.optionSmoothData) !== 0;
+        if (Number.isFinite(Number(settings.optionTileSize))) radarState.highRes = Number(settings.optionTileSize) === 512;
+        if (Number.isFinite(Number(settings.radarOpacity))) radarState.opacity = Number(settings.radarOpacity);
+        radarState.kind = optionKind === 'satellite' ? 'satellite' : 'radar';
+
         // Load and apply selected checkmarks for outlooks
         if (settings.selectedOutlooks && settings.selectedOutlooks.length > 0) {
             settings.selectedOutlooks.forEach(outlookType => {
@@ -247,19 +481,13 @@ function loadSettings() {
             }
         }
 
-        // Update UI labels, sliders, and buttons
-        document.getElementById('smoothing-button').innerHTML = optionSmoothData == 0 ? '<i class="fa-solid fa-wave-square"></i> Smoothing Off' : '<i class="fa-solid fa-wave-square"></i> Smoothing On';
-        document.getElementById('highres-button').innerHTML = optionTileSize == 256 ? '<i class="fa-solid fa-highlighter"></i> Low Res Radar' : '<i class="fa-solid fa-highlighter"></i> High Res Radar';
-        document.getElementById('colors').value = optionColorScheme;
+        // Update UI labels, sliders, and buttons (single writer for all radar
+        // controls, so the button text always reflects radarState).
+        syncRadarControls();
 
         // Update sliders and their values
         document.getElementById('alert-opacity-slider').value = alertOpacity;
         document.getElementById('alert-opacity-value').textContent = alertOpacity;
-        document.getElementById('radar-opacity-slider').value = radarOpacity;
-        document.getElementById('radar-opacity-value').textContent = radarOpacity;
-
-        // Update radar type radio button
-        document.querySelector(`input[name="radar-type"][value="${optionKind}"]`).checked = true;
 
         // Update button styles based on state
         const alertButton = document.getElementById("refreshalerts");
@@ -291,7 +519,7 @@ function loadSettings() {
     }
 
     // Ensure initialization with the loaded radar type
-    initialize(apiData, optionKind);
+    initialize(apiData, radarState.kind);
 }
 
 // Event listener for checkboxes to toggle outlook layers and save settings
@@ -660,7 +888,8 @@ function formatTimestamp(isoTimestamp) {
 }
 
 
-function changeRadarPosition(position, preloadOnly, force) {
+function changeRadarPosition(position, preloadOnly) {
+    if (!mapFrames.length) return;
     while (position >= mapFrames.length) {
         position -= mapFrames.length;
     }
@@ -668,25 +897,58 @@ function changeRadarPosition(position, preloadOnly, force) {
         position += mapFrames.length;
     }
 
-    var currentFrame = mapFrames[animationPosition];
     var nextFrame = mapFrames[position];
+    if (!nextFrame) return;
 
     addLayer(nextFrame);
 
-    if (preloadOnly || (isTilesLoading() && !force)) {
+    if (preloadOnly) {
         return;
     }
 
     animationPosition = position;
+    radarCurrentPath = nextFrame.path;
 
-    if (radarLayers[currentFrame.path]) {
-        radarLayers[currentFrame.path].setOpacity(0);
-    }
-    radarLayers[nextFrame.path].setOpacity(radarOpacity);
+    // The layers are persistent and cross-faded; a frame change never removes
+    // the outgoing layer before the incoming one has drawn (that was the
+    // source of the animation flicker).  All layers share the one pipeline
+    // state, so a frame can never show a stale palette/smoothing.
+    applyRadarStateToLayers();
+    pruneRadarLayers(nextFrame.path);
 
     var pastOrForecast = nextFrame.time > Date.now() / 1000 ? 'Future' : (nextFrame.time === mapFrames[lastPastFramePosition].time ? 'Current' : 'Past');
 
     document.getElementById("timestamp").innerHTML = pastOrForecast + " • " + formatDate(new Date(nextFrame.time * 1000).toISOString());
+}
+
+/**
+ * Bound the number of live frame layers.  Keeping the outgoing frame, the
+ * active frame and the preloaded neighbour is enough for seamless cross-fade
+ * playback; older layers are removed so canvases cannot accumulate across a
+ * full animation cycle.  Their decoded tiles stay in the shared cache (which
+ * is byte-bounded and pruned on refresh), so revisiting a frame is cheap.
+ */
+function pruneRadarLayers(activePath) {
+    var keep = {};
+    keep[activePath] = true;
+    // The frame still on screen during a hand-off must survive until the
+    // requested frame takes over.
+    if (radarVisiblePath) keep[radarVisiblePath] = true;
+    // Keep the preload target: the layer that is about to be shown next.
+    if (mapFrames.length) {
+        var idxCurrent = -1;
+        for (var q = 0; q < mapFrames.length; q++) {
+            if (mapFrames[q].path === activePath) { idxCurrent = q; break; }
+        }
+        if (idxCurrent >= 0) {
+            keep[mapFrames[(idxCurrent + 1) % mapFrames.length].path] = true;
+        }
+    }
+    for (var path in radarLayers) {
+        if (keep[path] || !radarLayers[path]) continue;
+        if (map.hasLayer(radarLayers[path])) map.removeLayer(radarLayers[path]);
+        delete radarLayers[path];
+    }
 }
 
 function logAlert(alertInfo) {
@@ -1544,14 +1806,7 @@ function updateAlertOpacity(value) {
 }
 
 function updateRadarOpacity(value) {
-    radarOpacity = parseFloat(value);
-    document.getElementById('radar-opacity-value').textContent = value;
-    Object.values(radarLayers).forEach(layer => {
-        if (layer && map.hasLayer(layer)) {
-            layer.setOpacity(radarOpacity);
-        }
-    });
-    saveSettings(); // Save settings after changing radar opacity
+    setRadarOpacity(value);
 }
 
 
@@ -1572,16 +1827,6 @@ function updateRadarOpacity(value) {
             return formattedTimeString;
         }
 
-        function startLoadingTile() {
-            loadingTilesCount++;    
-        }
-        function finishLoadingTile() {
-            setTimeout(function() { loadedTilesCount++; }, 250);
-        }
-        function isTilesLoading() {
-            return loadingTilesCount > loadedTilesCount;
-        }
-
         var apiRequest = new XMLHttpRequest();
         
         apiRequest.open("GET", "https://api.rainviewer.com/public/weather-maps.json", true);
@@ -1589,44 +1834,85 @@ pane: 'radarPane',
         apiRequest.onload = function(e) {
             apiData = JSON.parse(apiRequest.response);
             console.log("API Data Loaded:", apiData);
-            initialize(apiData, optionKind);
+            initialize(apiData, radarState.kind);
         };
         apiRequest.onerror = function(e) {
             console.error("API request error:", e);
         };
         apiRequest.send();
 
+/**
+ * (Re)build the radar timeline.
+ *
+ * This is the only heavy rebuild path: a fresh API response, a radar/satellite
+ * switch, or a refresh.  Settings changes that only affect pixel rendering go
+ * through `setRadarPipelineState`, which re-renders the live layers in place
+ * and never touches the timeline.
+ */
 function initialize(api, kind) {
     console.log("Initializing map with kind:", kind);
-    for (var i in radarLayers) {
-        map.removeLayer(radarLayers[i]);
-    }
-    for (var j in polygons) {
-        map.removeLayer(polygons[j]);
-    }
-    mapFrames = [];
-    radarLayers = [];
-    polygons = [];
-    animationPosition = 0;
-
     if (!api) {
         console.error("API data is not available.");
         return;
     }
+
+    // Advance the timeline without tearing down layers that are still valid.
+    // Frames keep their `path` across refreshes, so their layers (and decoded
+    // tiles) can be reused; only frames that disappeared are removed.  This
+    // also keeps the currently visible frame on screen while the new one loads
+    // (no flash on the periodic background refresh).
+    for (var j in polygons) {
+        if (polygons[j]) map.removeLayer(polygons[j]);
+    }
+    polygons = [];
+
+    var previousFrames = mapFrames.slice();
+    mapFrames = [];
     if (kind === 'radar' && api.radar && api.radar.past) {
         mapFrames = api.radar.past;
-        if (api.radar.nowcast) {
-            if (doFuture) {
-                mapFrames = mapFrames.concat(api.radar.nowcast);
-            }
+        if (api.radar.nowcast && doFuture) {
+            mapFrames = mapFrames.concat(api.radar.nowcast);
         }
-
         lastPastFramePosition = api.radar.past.length - 1;
-        showFrame(lastPastFramePosition, true);
     } else if (kind === 'satellite' && api.satellite && api.satellite.infrared) {
         mapFrames = api.satellite.infrared;
         lastPastFramePosition = api.satellite.infrared.length - 1;
-        showFrame(lastPastFramePosition, true);
+    }
+
+    // Remove only layers whose frame path is gone from the new timeline.
+    var livePaths = {};
+    for (var f = 0; f < mapFrames.length; f++) livePaths[mapFrames[f].path] = true;
+    for (var path in radarLayers) {
+        if (livePaths[path]) continue;
+        if (radarLayers[path] && map.hasLayer(radarLayers[path])) map.removeLayer(radarLayers[path]);
+        delete radarLayers[path];
+    }
+
+    // A refresh publishes a new frame set: drop decoded tiles that no longer
+    // belong to it (also resets the LRU bookkeeping), so alternating palettes
+    // cannot accumulate parallel copies across refreshes.
+    radarTileCache.retainFrames(mapFrames.map(function (f2) { return f2.path; }), [radarState.highRes ? 512 : 256]);
+
+    // Keep the same timeline position if the frames still exist; otherwise go
+    // to the newest frame.  Never blank the current frame while doing it.
+    var previousPositionPath = previousFrames[animationPosition] ? previousFrames[animationPosition].path : null;
+    var targetPosition = -1;
+    if (previousPositionPath) {
+        for (var q = 0; q < mapFrames.length; q++) {
+            if (mapFrames[q].path === previousPositionPath) { targetPosition = q; break; }
+        }
+    }
+    if (targetPosition < 0) targetPosition = lastPastFramePosition >= 0 ? lastPastFramePosition : 0;
+    // If the previously visible frame survived the refresh, keep it on screen
+    // while the target frame loads; otherwise nothing is visible yet.
+    radarCurrentPath = (radarVisiblePath && radarLayers[radarVisiblePath]) ? radarVisiblePath : null;
+    if (!radarCurrentPath) radarVisiblePath = null;
+    animationPosition = targetPosition;
+    if (mapFrames.length) {
+        // Jump to the target frame with no throttle; changeRadarPosition()
+        // sets animationPosition and cross-fades the layer.
+        lastFrameTime = 0;
+        showFrame(targetPosition, true);
     }
 
   loadWatches();
@@ -2242,26 +2528,22 @@ function updateButtonState(button, isActive) {
 
  
         function addLayer(frame) {
+        if (!apiData || !apiData.host) return radarLayers[frame.path] || null;
         if (!radarLayers[frame.path]) {
-            var colorScheme = optionKind == 'satellite' ? 0 : optionColorScheme;
-            var smooth = optionSmoothData;
-            var snow = optionSnowColors;
-
-            var source = new L.TileLayer(apiData.host + frame.path + '/' + optionTileSize + '/{z}/{x}/{y}/' + colorScheme + '/' + smooth + '_' + snow + '.png', {
-                tileSize: 256,
-                opacity: 0, // Set initial opacity to 0
-                zIndex: frame.time
-            });
-
-            source.on('loading', startLoadingTile);
-            source.on('load', finishLoadingTile); 
-            source.on('remove', finishLoadingTile);
-
+            var opts = radarPipelineOptions();
+            opts.framePath = frame.path;
+            opts.cache = radarTileCache;
+            // Starts at opacity 0: `applyRadarStateToLayers` raises the active
+            // frame to the slider opacity once it has tiles.  Adding does not
+            // tear down the grid, so preloading is seamless.
+            opts.opacity = 0;
+            var source = RadarPipeline.createRadarLayer(L, opts);
             radarLayers[frame.path] = source;
         }
         if (!map.hasLayer(radarLayers[frame.path])) {
             map.addLayer(radarLayers[frame.path]);
         }
+        return radarLayers[frame.path];
     }
 
 var loadingScreen = document.getElementById('loading-screen');
@@ -2269,7 +2551,7 @@ var loadingScreen = document.getElementById('loading-screen');
 apiRequest.onload = function(e) {
     apiData = JSON.parse(apiRequest.response);
     console.log("API Data Loaded:", apiData);
-    initialize(apiData, optionKind);
+    initialize(apiData, radarState.kind);
     // Remove the loading screen after initializing
     setTimeout(() => {
         loadingScreen.classList.add('fade-out');
@@ -2277,18 +2559,7 @@ apiRequest.onload = function(e) {
     }, 3200); // Adjust the delay as needed
 };
 
-    function updateRadarOpacity(value) {
-        radarOpacity = parseFloat(value);
-        document.getElementById('radar-opacity-value').textContent = value;
- // Update the opacity of the current frame only
-        var currentFrame = mapFrames[animationPosition];
-        if (currentFrame && radarLayers[currentFrame.path]) {
-            radarLayers[currentFrame.path].setOpacity(radarOpacity);
-        }
-
-        saveSettings(); // Save settings after changing radar opacity
-    }
-
+// updateRadarOpacity is defined once earlier in the file (wraps setRadarOpacity).
 
 let lastFrameTime = 0; // Keep track of the last frame update time
 const throttleDelay = 200; // Delay in milliseconds (adjust this as needed)
@@ -2297,23 +2568,17 @@ function showFrame(nextPosition, force) {
     const now = Date.now();
 
     // If the last frame update was within the throttleDelay, don't proceed
-    if (now - lastFrameTime < throttleDelay) return;
+    if (!force && now - lastFrameTime < throttleDelay) return;
 
     // Update the timestamp of the last frame update
     lastFrameTime = now;
 
-    // Remove the current frame before loading the next one
-    var currentFrame = mapFrames[animationPosition];
-
-    // Ensure the current frame exists and remove it
-    if (currentFrame && radarLayers[currentFrame.path]) {
-        map.removeLayer(radarLayers[currentFrame.path]);
-    }
-
     var preloadingDirection = nextPosition - animationPosition > 0 ? 1 : -1;
 
-    // Load the next frame
-    changeRadarPosition(nextPosition, false, force);
+    // Load the next frame.  The outgoing layer is NOT removed: layers are
+    // persistent and cross-faded by opacity, so nothing blanks out between
+    // frames.
+    changeRadarPosition(nextPosition, false);
 
     // Optionally preload the next frame in the direction of movement
     changeRadarPosition(nextPosition + preloadingDirection, true);
@@ -2369,7 +2634,9 @@ document.addEventListener('keydown', function(event) {
     function play() {
         showFrame(animationPosition + 1);
 
-        let delay = animationPosition == 12 ? 1500 : 400;
+        // Pause extra long on the newest frame so the loop visibly restarts.
+        let latestIndex = lastPastFramePosition + (doFuture ? (mapFrames.length - (lastPastFramePosition + 1)) : 0);
+        let delay = (animationPosition === latestIndex) ? 1500 : 400;
         delay = delay / animationSpeedMultiplier;  // Adjust delay based on speed multiplier
 
         animationTimer = setTimeout(play, delay);
@@ -2392,40 +2659,9 @@ document.addEventListener('keydown', function(event) {
             }
         }
 
-      function setRadarType(kind) {
-    if (kind == 'radar' || kind == 'satellite'){
-        optionKind = kind;
-        initialize(apiData, optionKind);
-    } else if (kind == 'future') {
-        doFuture = true;
-        initialize(apiData, optionKind);
-    } else if (kind == 'past') {
-        doFuture = false;
-        initialize(apiData, optionKind);
-    }
-    saveSettings(); // Save settings after changing radar type
-}
-
-        function setColors() {
-            var e = document.getElementById('colors');
-            optionColorScheme = e.options[e.selectedIndex].value;
-            initialize(apiData, optionKind);
-            saveSettings(); // Save settings after changing color scheme
-        }
-
-        function toggleHighRes() {
-            optionTileSize = optionTileSize == 256 ? 512 : 256;
-            document.getElementById('highres-button').innerHTML = optionTileSize == 256 ? '<i class="fa-solid fa-highlighter"></i> Low Res Radar' : '<i class="fa-solid fa-highlighter"></i> High Res Radar';
-            initialize(apiData, optionKind);
-            saveSettings(); // Save settings after toggling resolution
-        }
-
-        function toggleSmoothing() {
-            optionSmoothData = optionSmoothData == 0 ? 1 : 0;
-            document.getElementById('smoothing-button').innerHTML = optionSmoothData == 0 ? '<i class="fa-solid fa-wave-square"></i> Smoothing Off' : '<i class="fa-solid fa-wave-square"></i> Smoothing On';
-            initialize(apiData, optionKind);
-            saveSettings(); // Save settings after toggling smoothing
-        }
+      // setRadarType / setColors / toggleHighRes / toggleSmoothing are defined
+      // once near the top of the file as thin wrappers around
+      // setRadarPipelineState (single source of truth for the radar state).
 
         document.onkeydown = function (e) {
             e = e || window.event;
@@ -2446,26 +2682,33 @@ document.addEventListener('keydown', function(event) {
             e.preventDefault();
             return false;
         };
-async function refreshRadar() {
+/**
+ * Fetch the newest RainViewer manifest and rebuild the radar timeline.
+ * The decoded-tile cache is pruned inside initialize() to the new frame set,
+ * so a refresh never leaves tiles for frames that no longer exist.
+ */
+function refreshRadar() {
     console.log("Refreshing radar in the background");
-    try {
-        const response = await fetch("https://api.rainviewer.com/public/weather-maps.json");
-        if (!response.ok) throw new Error("Failed to fetch radar data");
-
-        const newApiData = await response.json();
-        apiData = newApiData; // Update global apiData
-
-        // Check if the radar pane exists; if not, create it
-        if (!map.getPane('radarPane')) {
-            map.createPane('radarPane');
-            map.getPane('radarPane').style.zIndex = 450; // Adjust z-index as needed
-        }
-
-        // Reinitialize radar layers with the updated data
-        initialize(apiData, optionKind);
-    } catch (error) {
-        console.error("Error during radar refresh:", error);
-    }
+    return fetch("https://api.rainviewer.com/public/weather-maps.json")
+        .then(function (response) {
+            if (!response.ok) throw new Error("Failed to fetch radar data");
+            return response.json();
+        })
+        .then(function (newApiData) {
+            apiData = newApiData;
+            if (!map.getPane('radarPane')) {
+                map.createPane('radarPane');
+                map.getPane('radarPane').style.zIndex = 450;
+            }
+            initialize(apiData, radarState.kind);
+            refreshInvestsLayers();
+            refreshHurricaneLayers();
+            loadLightningLayer();
+            refreshMesoscaleLayer();
+        })
+        .catch(function (error) {
+            console.error("Error during radar refresh:", error);
+        });
 }
 
 
@@ -2560,23 +2803,8 @@ document.addEventListener('DOMContentLoaded', function() {
     initializeButtonStates();
 });
 
-function toggleSmoothing() {
-    optionSmoothData = optionSmoothData == 0 ? 1 : 0;
-    var smoothingButton = document.getElementById('smoothing-button');
-    smoothingButton.innerHTML = optionSmoothData == 0 ? '<i class="fa-solid fa-wave-square"></i> Smoothing Off' : '<i class="fa-solid fa-wave-square"></i> Smoothing On';
-    smoothingButton.classList.toggle('toggle-off', optionSmoothData == 0);
-    initialize(apiData, optionKind);
-    saveSettings(); // Save settings after toggling smoothing
-}
-
-function toggleHighRes() {
-    optionTileSize = optionTileSize == 256 ? 512 : 256;
-    var highResButton = document.getElementById('highres-button');
-    highResButton.innerHTML = optionTileSize == 256 ? '<i class="fa-solid fa-highlighter"></i> Low Res Radar' : '<i class="fa-solid fa-highlighter"></i> High Res Radar';
-    highResButton.classList.toggle('toggle-off', optionTileSize == 256);
-    initialize(apiData, optionKind);
-    saveSettings(); // Save settings after toggling resolution
-}
+// toggleSmoothing / toggleHighRes are defined once near the top of the file
+// (thin wrappers around setRadarPipelineState).
 
 document.onkeydown = function (e) {
     e = e || window.event;
@@ -2598,23 +2826,7 @@ document.onkeydown = function (e) {
     return false;
 };
 
-function refreshRadar() {
-    console.log("Refreshing radar in the background");
-    var apiRequest = new XMLHttpRequest();
-    apiRequest.open("GET", "https://api.rainviewer.com/public/weather-maps.json", true);
-    apiRequest.onload = function(e) {
-        // store the API response for re-use purposes in memory
-        apiData = JSON.parse(apiRequest.response);
-        initialize(apiData, optionKind);
-    };
-    apiRequest.send();
-
- refreshInvestsLayers();
- refreshHurricaneLayers();
-loadLightningLayer();
-refreshMesoscaleLayer();
-
-}
+// refreshRadar is defined once near the top of the file.
 
 
 
@@ -2648,7 +2860,6 @@ function toggleLayer(layerType, outlookType = null) {
         document.getElementById('highres-button').disabled = !radarON;
         document.getElementById('colors').disabled = !radarON;
 
-        optionColorScheme = radarON ? 6 : 0;
         optionKind = 'radar';
 
         if (!radarON && satelliteON) {
@@ -2664,7 +2875,6 @@ function toggleLayer(layerType, outlookType = null) {
         document.getElementById('colors').disabled = satelliteON;
 
         optionKind = satelliteON ? 'satellite' : 'radar';
-        optionColorScheme = satelliteON ? 0 : 6;
 
         if (!satelliteON && radarON) {
             toggleLayer('radar');
@@ -2749,8 +2959,14 @@ function toggleLayer(layerType, outlookType = null) {
         localStorage.setItem('mesoscaleLayerVisible', mesoscaleLayerVisible);
     }
 
-    initialize(apiData, optionKind);
-    saveSettings(); // Save settings after any layer change
+    // Radar-type changes must go through the pipeline state so the layer,
+    // buttons, dropdown and persisted settings stay consistent.  Other layer
+    // toggles leave the radar pipeline untouched.
+    if (layerType === 'radar' || layerType === 'satellite') {
+        setRadarPipelineState({ kind: optionKind });
+    } else {
+        saveSettings(); // Save settings after any layer change
+    }
 }
 
 

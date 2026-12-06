@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Radar pipeline browser harness</title>
+<style>
+  #map { width: 512px; height: 512px; }
+  canvas.radar-tile-canvas { image-rendering: pixelated; }
+</style>
+<script src="https://unpkg.com/leaflet@1.7.1/dist/leaflet.js"></script>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.7.1/dist/leaflet.css">
+<script src="../../radar-pipeline.js"></script>
+</head>
+<body>
+<div id="map"></div>
+<script>
+// ---------------------------------------------------------------------------
+// Local synthetic tiles (no network imagery needed for acceptance).
+// Intensity is quantised into hard bands so smoothing on/off is measurable.
+// ---------------------------------------------------------------------------
+function makeTileData(size, tileId) {
+  var canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  var ctx = canvas.getContext('2d');
+  var img = ctx.createImageData(size, size);
+  for (var y = 0; y < size; y++) {
+    for (var x = 0; x < size; x++) {
+      var p = (y * size + x) * 4;
+      var cx = x - size / 2;
+      var cy = y - size / 2;
+      var r = Math.sqrt(cx * cx + cy * cy) / (size / 2);
+      if (r > 0.85) continue; // transparent margin = no echo
+      var band = Math.floor((1 - r) * 6 + (tileId % 3) * 0.35) / 6;
+      var intensity = Math.round(255 * Math.max(0, Math.min(1, band)));
+      img.data[p] = intensity;
+      img.data[p + 1] = intensity;
+      img.data[p + 2] = Math.min(255, intensity + 20);
+      img.data[p + 3] = 255;
+    }
+  }
+  return { width: size, height: size, data: img.data };
+}
+
+function makeLoader() {
+  var calls = 0;
+  var loader = function (url) {
+    calls++;
+    var m = url.match(/\/(\d+)\/(\d+)\/(\d+)\/(\d+)\/0\/0_(\d+)\.png$/);
+    var size = m ? Number(m[1]) : 256;
+    var z = m ? Number(m[2]) : 0;
+    var x = m ? Number(m[3]) : 0;
+    var y = m ? Number(m[4]) : 0;
+    var tileId = (z * 31 + x * 7 + y) % 7;
+    // Yield a macrotask so an in-flight state change can interleave.
+    return new Promise(function (resolve) {
+      setTimeout(function () {
+        resolve(makeTileData(size === 512 ? 512 : 256, tileId + 1));
+      }, 0);
+    });
+  };
+  loader.getCalls = function () { return calls; };
+  return loader;
+}
+
+// Canvas round-trips through premultiplied alpha, so a byte-exact compare of
+// putImageData/getImageData is not valid for translucent pixels.  Use a small
+// per-channel tolerance instead.
+var READBACK_TOLERANCE = 4;
+
+function tileElements(layer) {
+  var out = [];
+  if (!layer || !layer._tiles) return out;
+  Object.keys(layer._tiles).sort().forEach(function (k) {
+    var el = layer._tiles[k].el;
+    if (el && el.getContext) out.push(el);
+  });
+  return out;
+}
+
+function readPixels(el) {
+  return el.getContext('2d', { willReadFrequently: true })
+    .getImageData(0, 0, el.width, el.height).data;
+}
+
+function snapshot(layer) {
+  return tileElements(layer).map(function (el) {
+    var d = readPixels(el);
+    var sum = 0, opaque = 0, checksum = 0;
+    for (var p = 0; p < d.length; p += 4) {
+      if (d[p + 3] > 0) {
+        opaque++;
+        sum += d[p] + d[p + 1] + d[p + 2];
+        checksum = (checksum * 31 + d[p] * 3 + d[p + 1] * 5 + d[p + 2] * 7 + d[p + 3]) >>> 0;
+      }
+    }
+    return { w: el.width, opaque: opaque, sum: sum, checksum: checksum };
+  });
+}
+
+function firstOpaque(el) {
+  var d = readPixels(el);
+  for (var p = 0; p < d.length; p += 4) {
+    if (d[p + 3] > 0) return [d[p], d[p + 1], d[p + 2], d[p + 3]];
+  }
+  return null;
+}
+
+// Sum of squared horizontal neighbour differences over opaque pixels.  Sharp
+// edges (smoothing off) score far higher than a blurred field.
+function edgeEnergy(el) {
+  var d = readPixels(el);
+  var total = 0, count = 0;
+  for (var y = 0; y < el.height; y++) {
+    for (var x = 0; x < el.width - 1; x++) {
+      var a = (y * el.width + x) * 4, b = a + 4;
+      if (d[a + 3] === 0 || d[b + 3] === 0) continue;
+      var dr = d[a] - d[b], dg = d[a + 1] - d[b + 1], db = d[a + 2] - d[b + 2];
+      total += dr * dr + dg * dg + db * db;
+      count++;
+    }
+  }
+  return count ? total / count : 0;
+}
+
+function waitFor(predicate, timeoutMs) {
+  timeoutMs = timeoutMs || 5000;
+  return new Promise(function (resolve, reject) {
+    var started = performance.now();
+    (function poll() {
+      var v = false;
+      try { v = predicate(); } catch (e) { v = false; }
+      if (v) return resolve(v);
+      if (performance.now() - started > timeoutMs) return reject(new Error('timeout'));
+      setTimeout(poll, 20);
+    })();
+  });
+}
+
+async function settle(layer) {
+  await waitFor(function () {
+    return layer.pendingTiles() === 0 && tileElements(layer).length > 0;
+  });
+  await new Promise(function (r) { setTimeout(r, 60); });
+}
+
+// Canvas stores pixels premultiplied, so getImageData() cannot reproduce a
+// straight-alpha image byte-for-byte (low-alpha channels are rounded).  Compare
+// the two images in premultiplied space with a per-channel tolerance instead.
+function premultiplied(rgba, i) {
+  var a = rgba[i + 3];
+  return [rgba[i] * a / 255, rgba[i + 1] * a / 255, rgba[i + 2] * a / 255, a];
+}
+
+function imagesMatch(expected, got, tolerance) {
+  if (expected.length !== got.length) return false;
+  for (var i = 0; i < expected.length; i += 4) {
+    var e = premultiplied(expected, i);
+    var g = premultiplied(got, i);
+    for (var c = 0; c < 4; c++) {
+      if (Math.abs(e[c] - g[c]) > tolerance) return false;
+    }
+  }
+  return true;
+}
+
+// Compare a tile canvas with a pipeline render of its cached source under the
+// layer's *current* options, allowing the premultiplied readback tolerance.
+function tilesMatchDetailed(scene, tolerance) {
+  tolerance = tolerance === undefined ? READBACK_TOLERANCE : tolerance;
+  var opts = scene.layer._radarOptions;
+  var details = [];
+  tileElements(scene.layer).forEach(function (el) {
+    var coords = el._radarCoords;
+    if (!coords) return;
+    var key = scene.layer._sourceKey(coords);
+    var source = scene.cache.peek(key);
+    if (!source) return;
+    var expected = RadarPipeline.renderTile(source, { colorScheme: opts.colorScheme, smoothing: opts.smoothing, colorize: opts.colorize, outputSize: opts.renderTileSize });
+    var got = readPixels(el);
+    if (!imagesMatch(expected.data, got, tolerance)) {
+      var worst = 0, worstIdx = -1;
+      for (var i = 0; i < expected.data.length; i += 4) {
+        var e = premultiplied(expected.data, i);
+        var g = premultiplied(got, i);
+        for (var c = 0; c < 4; c++) {
+          var dd = Math.abs(e[c] - g[c]);
+          if (dd > worst) { worst = dd; worstIdx = i; }
+        }
+      }
+      details.push({ coords: coords, worst: worst, exp: Array.from(expected.data.slice(worstIdx, worstIdx + 4)), got: Array.from(got.slice(worstIdx, worstIdx + 4)) });
+    }
+  });
+  return details;
+}
+function tilesMatch(scene, tolerance) {
+  tolerance = tolerance === undefined ? READBACK_TOLERANCE : tolerance;
+  var opts = scene.layer._radarOptions;
+  var checked = 0, mismatched = 0, missingSource = 0;
+  tileElements(scene.layer).forEach(function (el) {
+    var coords = el._radarCoords;
+    if (!coords) return;
+    var key = scene.layer._sourceKey(coords);
+    var source = scene.cache.peek(key);
+    if (!source) { missingSource++; return; }
+    var expected = RadarPipeline.renderTile(source, {
+      colorScheme: opts.colorScheme,
+      smoothing: opts.smoothing,
+      colorize: opts.colorize,
+      outputSize: opts.renderTileSize
+    });
+    var got = readPixels(el);
+    checked++;
+    if (!imagesMatch(expected.data, got, tolerance)) mismatched++;
+  });
+  return { checked: checked, mismatched: mismatched, missingSource: missingSource };
+}
+
+// Direct pipeline render for a known coords (avoids canvas readback entirely).
+function directRender(scene, coords, options) {
+  var key = scene.layer._sourceKey(coords);
+  var source = scene.cache.peek(key);
+  if (!source) return null;
+  return RadarPipeline.renderTile(source, options);
+}
+
+function edgeEnergyOfImage(image) {
+  var d = image.data, total = 0, count = 0;
+  for (var y = 0; y < image.height; y++) {
+    for (var x = 0; x < image.width - 1; x++) {
+      var a = (y * image.width + x) * 4, b = a + 4;
+      if (d[a + 3] === 0 || d[b + 3] === 0) continue;
+      var dr = d[a] - d[b], dg = d[a + 1] - d[b + 1], db = d[a + 2] - d[b + 2];
+      total += dr * dr + dg * dg + db * db;
+      count++;
+    }
+  }
+  return count ? total / count : 0;
+}
+
+var HARNESS = {};
+
+HARNESS.run = async function () {
+  var results = {};
+  var map = L.map('map', { zoomControl: false }).setView([35, -97], 5);
+  var loader = makeLoader();
+  var cache = RadarPipeline.createTileCache({ loadPixels: loader, maxEntries: 400 });
+  var layer = RadarPipeline.createRadarLayer(L, {
+    host: 'https://tilecache.rainviewer.com',
+    framePath: '/v2/radar/harness-frame',
+    sourceTileSize: 256,
+    snow: 1,
+    colorScheme: 6,
+    smoothing: true,
+    colorize: true,
+    renderTileSize: 256,
+    displayTileSize: 256,
+    opacity: 0.7,
+    cache: cache
+  });
+  var scene = { layer: layer, cache: cache };
+  layer.addTo(map);
+  await settle(layer);
+
+  var baseSnap = snapshot(layer);
+  results.baseTileCount = baseSnap.length;
+  results.baseOpaque = baseSnap.reduce(function (a, t) { return a + t.opaque; }, 0);
+  results.baseFirstPixel = firstOpaque(tileElements(layer)[0]);
+  results.baseAllTilesMatchRender = tilesMatch(scene);
+
+  // (1) Palette switch re-colours tiles already on screen, no extra fetches.
+  var callsBefore = loader.getCalls();
+  layer.setRenderOptions({ colorScheme: 1 });
+  await new Promise(function (r) { setTimeout(r, 60); });
+  var paletteSnap = snapshot(layer);
+  results.paletteChangedExistingTiles = JSON.stringify(paletteSnap) !== JSON.stringify(baseSnap);
+  results.paletteFirstPixel = firstOpaque(tileElements(layer)[0]);
+  results.paletteReusedNetworkTiles = loader.getCalls() === callsBefore;
+  results.paletteAllTilesMatchRender = tilesMatch(scene);
+  results.paletteCacheEntries = cache.stats().entries;
+
+  // (2) Smoothing off restores hard edges, with no leftover interpolation.
+  layer.setRenderOptions({ colorScheme: 6, smoothing: true });
+  await settle(layer);
+  var smoothSnap = snapshot(layer);
+  var smoothCanvasEnergy = edgeEnergy(tileElements(layer)[0]);
+  var smoothVerified = tilesMatch(scene);
+
+  layer.setRenderOptions({ smoothing: false });
+  await settle(layer);
+  var hardSnap = snapshot(layer);
+  var hardCanvasEnergy = edgeEnergy(tileElements(layer)[0]);
+  var hardVerified = tilesMatch(scene);
+
+  // Independent of canvas readback: compute energy straight from the pipeline.
+  var firstCoords = tileElements(layer)[0]._radarCoords;
+  var dirSmooth = directRender(scene, firstCoords, { colorScheme: 6, smoothing: true, outputSize: 256 });
+  var dirHard = directRender(scene, firstCoords, { colorScheme: 6, smoothing: false, outputSize: 256 });
+
+  results.smoothingChangedPixels = JSON.stringify(hardSnap) !== JSON.stringify(smoothSnap);
+  results.smoothingSmoothEnergyCanvas = smoothCanvasEnergy;
+  results.smoothingHardEnergyCanvas = hardCanvasEnergy;
+  results.smoothingSmoothEnergy = dirSmooth ? edgeEnergyOfImage(dirSmooth) : null;
+  results.smoothingHardEnergy = dirHard ? edgeEnergyOfImage(dirHard) : null;
+  results.smoothingHardEdgesSharper =
+    (dirSmooth && dirHard) ? edgeEnergyOfImage(dirHard) > edgeEnergyOfImage(dirSmooth) * 1.2 : null;
+  results.smoothingHardEdgesSharperCanvas = hardCanvasEnergy > smoothCanvasEnergy * 1.2;
+  results.smoothingSmoothVerified = smoothVerified;
+  results.smoothingHardVerified = hardVerified;
+
+  // Turning smoothing back on must reproduce the earlier smoothed state exactly
+  // (proving no stale interpolation is reused in either direction).
+  layer.setRenderOptions({ smoothing: true });
+  await settle(layer);
+  results.smoothingReversible = JSON.stringify(snapshot(layer)) === JSON.stringify(smoothSnap);
+
+  // (3) Opacity is applied on the layer container, not baked into pixels.
+  var preOpacity = snapshot(layer);
+  layer.setRadarOpacity(0.25);
+  await new Promise(function (r) { setTimeout(r, 60); });
+  results.opacityPixelsUnchanged = JSON.stringify(snapshot(layer)) === JSON.stringify(preOpacity);
+  results.containerOpacity = layer._container ? layer._container.style.opacity : '';
+  layer.setRadarOpacity(0.7);
+
+  // (4) Palette + smoothing change while tile fetches are in flight: the final
+  // on-screen frame must be rendered with the newest state (no half-old mix).
+  layer.setRenderOptions({ colorScheme: 6, smoothing: true });
+  await settle(layer);
+  var beforeRace = snapshot(layer);
+  cache.clear(); // force fresh fetches so they are genuinely in flight
+  layer.redraw();
+  await new Promise(function (r) { setTimeout(r, 0); });
+  // Flip state mid-flight.
+  layer.setRenderOptions({ colorScheme: 8, smoothing: false });
+  var generationAtFlip = layer._radarGeneration;
+  await settle(layer);
+  results.raceChanged = JSON.stringify(snapshot(layer)) !== JSON.stringify(beforeRace);
+  results.raceGenerationAtFlip = generationAtFlip;
+  results.raceAllTilesLatestState = tilesMatch(scene);
+  // The loaded tiles must equal the *latest* state, not an earlier one.
+  results.raceMatchesLatestState = tilesMatch(scene).mismatched === 0;
+  results.raceTileStateVersions = tileElements(layer).map(function (el) { return el._radarStateVersion; });
+  results.raceCurrentGeneration = layer._radarGeneration;
+
+  // (5) Alternating palettes/smoothing must not grow the tile cache.
+  var entriesBefore = cache.stats().entries;
+  var bytesBefore = cache.stats().bytes;
+  for (var i = 0; i < 8; i++) {
+    layer.setRenderOptions({ colorScheme: [6, 1, 8, 2][i % 4], smoothing: i % 2 === 0 });
+  }
+  await settle(layer);
+  results.cacheEntriesStable = cache.stats().entries === entriesBefore;
+  results.cacheBytesStable = cache.stats().bytes === bytesBefore;
+  results.cacheEntries = cache.stats().entries;
+
+  // (6) Resolution switch: source level changes, and after the app's normal
+  // refresh-style prune only the two source sizes of the live frame remain
+  // (never one entry per past palette), and the visible tiles match a render
+  // of the newly fetched sources.
+  layer.setRenderOptions({ colorScheme: 6, smoothing: true, sourceTileSize: 512 });
+  await settle(layer);
+  results.resolutionAllTilesMatchRender = tilesMatch(scene);
+  var sizesAfterSwitch = cache.stats().sizes;
+  cache.retainFrames(['/v2/radar/harness-frame'], [256, 512]);
+  results.resolutionCacheAfterPrune = {
+    entries: cache.stats().entries,
+    sizes: cache.stats().sizes
+  };
+  results.resolutionNoDuplicateAcrossPalettes =
+    sizesAfterSwitch['256'] === sizesAfterSwitch['512'];
+  results.resolutionLoaderCalls = loader.getCalls();
+  await settle(layer);
+  results.resolutionSettledPending = layer.pendingTiles();
+
+  map.remove();
+  return results;
+};
+
+window.__HARNESS_RESULTS__ = null;
+window.__HARNESS_ERROR__ = null;
+HARNESS.run().then(function (r) {
+  window.__HARNESS_RESULTS__ = r;
+  var out = document.createElement('pre');
+  out.id = 'harness-results';
+  out.textContent = JSON.stringify(r);
+  document.body.appendChild(out);
+  console.log('HARNESS_OK ' + JSON.stringify(r));
+}).catch(function (e) {
+  window.__HARNESS_ERROR__ = String(e && e.stack || e);
+  var out = document.createElement('pre');
+  out.id = 'harness-error';
+  out.textContent = window.__HARNESS_ERROR__;
+  document.body.appendChild(out);
+  console.log('HARNESS_ERR ' + window.__HARNESS_ERROR__);
+});
+</script>
+</body>
+</html>
